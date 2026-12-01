@@ -140,16 +140,18 @@ impl SessionEvent<'_> {
 }
 
 /// Events that arrive before the manager knows the id can't be routed through
-/// state updates alone; sessions send their own state events on the same channel.
-pub fn spawn_session_task<F>(
+/// state updates alone; sessions send their own state events on the same sink.
+/// `S` is that sink: `Channel<String>` for the GUI, or the MCP mirror sink.
+pub fn spawn_session_task_sink<S, F>(
     mgr: &SessionManager,
     kind: SessionKind,
     label: String,
-    tx: SessionTx,
+    sink: S,
     task: F,
 ) -> u32
 where
-    F: FnOnce(u32, SessionTx, tokio::sync::oneshot::Receiver<()>) + Send + 'static,
+    S: Send + 'static,
+    F: FnOnce(u32, S, tokio::sync::oneshot::Receiver<()>) + Send + 'static,
 {
     let id = mgr.alloc_id();
     let (close_tx, close_rx) = tokio::sync::oneshot::channel();
@@ -163,17 +165,31 @@ where
         close_tx,
     });
     tauri::async_runtime::spawn(async move {
-        tokio::task::spawn_blocking(move || task(id, tx, close_rx));
+        tokio::task::spawn_blocking(move || task(id, sink, close_rx));
     });
     id
 }
 
+/// GUI path: tauri `Channel<String>` as the sink.
+pub fn spawn_session_task<F>(
+    mgr: &SessionManager,
+    kind: SessionKind,
+    label: String,
+    tx: SessionTx,
+    task: F,
+) -> u32
+where
+    F: FnOnce(u32, SessionTx, tokio::sync::oneshot::Receiver<()>) + Send + 'static,
+{
+    spawn_session_task_sink(mgr, kind, label, tx, task)
+}
+
 #[tauri::command]
-pub fn session_list(mgr: State<'_, SessionManager>) -> Vec<SessionInfo> {
+pub fn session_list(mgr: State<'_, std::sync::Arc<SessionManager>>) -> Vec<SessionInfo> {
     mgr.list()
 }
 
 #[tauri::command]
-pub fn session_close(mgr: State<'_, SessionManager>, id: u32) -> bool {
+pub fn session_close(mgr: State<'_, std::sync::Arc<SessionManager>>, id: u32) -> bool {
     mgr.close(id)
 }

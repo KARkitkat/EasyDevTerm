@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::State;
 
-use crate::session::{close_requested, spawn_session_task, SessionKind, SessionManager};
+use crate::session::{close_requested, spawn_session_task_sink, SessionKind, SessionManager};
 
 #[derive(Debug, Deserialize)]
 pub struct SerialOpenArgs {
@@ -109,11 +109,27 @@ pub static PORT_REGISTRY: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<u32, std::sync::Arc<std::sync::Mutex<PortEntry>>>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
-#[tauri::command]
-pub fn serial_open(
-    mgr: State<'_, SessionManager>,
+/// What receives session events (base64 data / state JSON strings). The
+/// frontend path uses a tauri Channel; MCP passes its own sink.
+pub trait EventSink: Send + Sync + 'static {
+    fn send(&self, json: String);
+}
+
+/// Adapter so the GUI keeps its `Channel<String>` unchanged.
+pub struct ChannelSink(pub Channel<String>);
+
+impl EventSink for ChannelSink {
+    fn send(&self, json: String) {
+        let _ = self.0.send(json);
+    }
+}
+
+/// Shared open+spawn logic for the GUI command and the MCP server. Blocking
+/// port open happens on the caller's thread; returns the session id.
+pub fn serial_open_impl(
+    mgr: &SessionManager,
     args: SerialOpenArgs,
-    on_event: Channel<String>,
+    sink: std::sync::Arc<dyn EventSink>,
 ) -> Result<u32, String> {
     let port_name = args.port.clone();
     let label = args
@@ -142,13 +158,13 @@ pub fn serial_open(
 
     // The port is owned solely by the IO loop below (no Arc needed); the
     // writer command path goes through the mpsc queue instead.
-    let id = spawn_session_task(
-        mgr.inner(),
+    let id = spawn_session_task_sink(
+        mgr,
         SessionKind::Serial,
         label,
-        on_event,
-        move |id, tx, mut close_rx| {
-            let _ = tx.send(r#"{"event":"state","state":"open"}"#.into());
+        sink,
+        move |id, sink, mut close_rx| {
+            sink.send(r#"{"event":"state","state":"open"}"#.into());
 
             PORT_REGISTRY.lock().unwrap().insert(
                 id,
@@ -199,19 +215,15 @@ pub fn serial_open(
                     }
                 };
                 if n > 0 {
-                    let msg = format!(
+                    sink.send(format!(
                         "{{\"event\":\"data\",\"bytes\":\"{}\"}}",
                         base64_encode(&buf[..n])
-                    );
-                    if tx.send(msg).is_err() {
-                        reason = "frontend channel gone".to_string();
-                        break;
-                    }
+                    ));
                 }
             }
 
             PORT_REGISTRY.lock().unwrap().remove(&id);
-            let _ = tx.send(format!(
+            sink.send(format!(
                 "{{\"event\":\"state\",\"state\":\"closed\",\"reason\":\"{}\"}}",
                 reason
             ));
@@ -219,6 +231,19 @@ pub fn serial_open(
     );
 
     Ok(id)
+}
+
+#[tauri::command]
+pub fn serial_open(
+    mgr: State<'_, std::sync::Arc<SessionManager>>,
+    args: SerialOpenArgs,
+    on_event: Channel<String>,
+) -> Result<u32, String> {
+    serial_open_impl(
+        &mgr,
+        args,
+        std::sync::Arc::new(ChannelSink(on_event)),
+    )
 }
 
 /// base64 helpers shared by all transports.
@@ -252,7 +277,7 @@ pub fn base64_encode(data: &[u8]) -> String {
 /// IO loop and return immediately (microseconds, no lock/port wait).
 #[tauri::command]
 pub fn serial_write(
-    mgr: State<'_, SessionManager>,
+    mgr: State<'_, std::sync::Arc<SessionManager>>,
     id: u32,
     data_base64: String,
 ) -> Result<(), String> {

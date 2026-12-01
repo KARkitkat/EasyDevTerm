@@ -1,5 +1,12 @@
 // Mirror of src-tauri/src/telnet.rs iac_filter for host-side unit testing.
 // Keep in sync with the tauri crate (checked by test parity in CI habit).
+
+// Direct include of the MCP pure-logic module (buffer + JSON-RPC dispatch):
+// it has no tauri dependency, so the host tests run the REAL code instead of
+// a mirror.
+#[path = "../../../src-tauri/src/mcp_core.rs"]
+pub mod mcp_core;
+
 pub const IAC: u8 = 255;
 pub const DONT: u8 = 254;
 pub const DO: u8 = 253;

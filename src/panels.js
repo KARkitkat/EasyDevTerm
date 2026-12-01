@@ -2078,6 +2078,21 @@ export async function showSettingsPanel() {
       </div>
     </div>
 
+    <div class="settings-card">
+      <div class="sc-head">
+        <span class="sc-title">MCP 服务</span>
+        <label class="toggle-switch" title="启用/停用 MCP 服务">
+          <input type="checkbox" id="st-mcp-enabled" ${s.mcp_enabled ? "checked" : ""} />
+          <span class="tg-slider"></span>
+        </label>
+      </div>
+      <p class="muted">在 127.0.0.1 开一个 MCP 接口,本机的 AI 助手(Claude 等)可列出串口、开串口/Telnet 连接、收发数据、断开。仅监听本机回环地址。</p>
+      <div class="row"><span class="sc-label">端口</span><input id="st-mcp-port" type="number" min="1024" max="65535" value="${s.mcp_port ?? 7632}" style="flex:1" /></div>
+      <div class="row"><span class="sc-label">令牌</span><input id="st-mcp-token" type="password" value="${escHtml(s.mcp_token ?? "")}" placeholder="留空 = 无鉴权" style="flex:1" /></div>
+      <p class="muted" id="st-mcp-status">已停用。</p>
+      <div class="row"><input readonly id="st-mcp-hint" value="claude mcp add --transport http devterm http://127.0.0.1:${s.mcp_port ?? 7632}/mcp" style="flex:1" /><button id="st-mcp-copy" title="复制接入命令">复制</button></div>
+    </div>
+
     <p class="muted" id="st-status">改动即自动保存。</p>
   `;
 
@@ -2144,6 +2159,10 @@ export async function showSettingsPanel() {
           pass: row.querySelector(".rl-pass").value,
         }))
         .filter((r) => r.target && r.user);
+      // mcp card
+      cur.mcp_enabled = p.querySelector("#st-mcp-enabled").checked;
+      cur.mcp_port = parseInt(p.querySelector("#st-mcp-port").value, 10) || 7632;
+      cur.mcp_token = p.querySelector("#st-mcp-token").value;
       await invoke("settings_set", { settings: cur });
       applyAppearance(cur);
       await autoLogin.reload();
@@ -2197,6 +2216,31 @@ export async function showSettingsPanel() {
     p.querySelector(sel).addEventListener("input", scheduleSave);
     p.querySelector(sel).addEventListener("change", scheduleSave);
   }
+  // mcp card inputs; port changes also refresh the copyable hint line
+  const mcpHint = p.querySelector("#st-mcp-hint");
+  const mcpPort = p.querySelector("#st-mcp-port");
+  const mcpStatus = p.querySelector("#st-mcp-status");
+  function refreshMcpHint() {
+    mcpHint.value = `claude mcp add --transport http devterm http://127.0.0.1:${parseInt(mcpPort.value, 10) || 7632}/mcp`;
+  }
+  for (const sel of ["#st-mcp-enabled", "#st-mcp-port", "#st-mcp-token"]) {
+    p.querySelector(sel).addEventListener("input", scheduleSave);
+    p.querySelector(sel).addEventListener("change", scheduleSave);
+  }
+  mcpPort.addEventListener("input", refreshMcpHint);
+  p.querySelector("#st-mcp-enabled").addEventListener("change", () => {
+    mcpStatus.textContent = p.querySelector("#st-mcp-enabled").checked
+      ? "启动中…(约 1 秒内生效)" : "已停用。";
+  });
+  p.querySelector("#st-mcp-copy").addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(mcpHint.value);
+      status.textContent = "接入命令已复制";
+      setTimeout(() => { status.textContent = "改动即自动保存。"; }, 1500);
+    } catch (e) {
+      status.textContent = String(e);
+    }
+  });
   // zoom slider: live % readout next to the thumb
   const zoomInput = p.querySelector("#st-ui-zoom");
   const zoomVal = p.querySelector("#st-ui-zoom-val");

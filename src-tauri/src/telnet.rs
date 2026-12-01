@@ -5,13 +5,14 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::mpsc;
 use std::time::Duration;
 
 use serde::Deserialize;
 use tauri::ipc::Channel;
 use tauri::State;
 
-use crate::session::{close_requested, spawn_session_task, SessionKind, SessionManager};
+use crate::session::{close_requested, SessionKind, SessionManager};
 
 const IAC: u8 = 255;
 const DONT: u8 = 254;
@@ -116,13 +117,14 @@ pub fn iac_filter(input: &[u8], out: &mut Vec<u8>, replies: &mut Vec<u8>) {
 pub static TELNET_REGISTRY: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<u32, mpsc::SyncSender<Vec<u8>>>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-use std::sync::mpsc;
 
-#[tauri::command]
-pub async fn telnet_open(
-    mgr: State<'_, SessionManager>,
+/// Shared connect+spawn logic for the GUI command and the MCP server. The
+/// connect is blocking (bounded by CONNECT_TIMEOUT_MS); the caller must not
+/// be the UI thread. Returns the session id.
+pub fn telnet_open_impl(
+    mgr: &SessionManager,
     args: TelnetOpenArgs,
-    on_event: Channel<String>,
+    sink: std::sync::Arc<dyn crate::serial::EventSink>,
 ) -> Result<u32, String> {
     let addr = format!("{}:{}", args.host, args.port);
     let label = args
@@ -130,13 +132,7 @@ pub async fn telnet_open(
         .clone()
         .unwrap_or_else(|| format!("telnet {}", args.host));
 
-    // Connect off the main thread: sync commands run on the main thread, so a
-    // blocking connect there would freeze the whole UI for the timeout.
-    let stream = tauri::async_runtime::spawn_blocking(move || {
-        connect_timeout(&addr, Duration::from_millis(CONNECT_TIMEOUT_MS))
-    })
-    .await
-    .map_err(|e| format!("连接任务失败: {e}"))??;
+    let stream = connect_timeout(&addr, Duration::from_millis(CONNECT_TIMEOUT_MS))?;
     stream
         .set_nodelay(true)
         .ok();
@@ -144,13 +140,13 @@ pub async fn telnet_open(
         .set_read_timeout(Some(Duration::from_millis(50)))
         .ok();
 
-    let id = spawn_session_task(
-        mgr.inner(),
+    let id = crate::session::spawn_session_task_sink(
+        mgr,
         SessionKind::Telnet,
         label,
-        on_event,
-        move |id, tx, mut close_rx| {
-            let _ = tx.send(r#"{"event":"state","state":"open"}"#.into());
+        sink,
+        move |id, sink, mut close_rx| {
+            sink.send(r#"{"event":"state","state":"open"}"#.into());
 
             let (write_tx, write_rx) = mpsc::sync_channel::<Vec<u8>>(64);
             TELNET_REGISTRY.lock().unwrap().insert(id, write_tx);
@@ -203,19 +199,15 @@ pub async fn telnet_open(
                     }
                 }
                 if !clean.is_empty() {
-                    let msg = format!(
+                    sink.send(format!(
                         "{{\"event\":\"data\",\"bytes\":\"{}\"}}",
                         crate::serial::base64_encode(&clean)
-                    );
-                    if tx.send(msg).is_err() {
-                        reason = "frontend channel gone".to_string();
-                        break;
-                    }
+                    ));
                 }
             }
 
             TELNET_REGISTRY.lock().unwrap().remove(&id);
-            let _ = tx.send(format!(
+            sink.send(format!(
                 "{{\"event\":\"state\",\"state\":\"closed\",\"reason\":\"{}\"}}",
                 reason
             ));
@@ -223,6 +215,26 @@ pub async fn telnet_open(
     );
 
     Ok(id)
+}
+
+#[tauri::command]
+pub async fn telnet_open(
+    mgr: State<'_, std::sync::Arc<SessionManager>>,
+    args: TelnetOpenArgs,
+    on_event: Channel<String>,
+) -> Result<u32, String> {
+    // The GUI command is async on the main thread: keep the blocking connect
+    // off it by running the whole impl on a blocking worker.
+    let mgr = mgr.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        telnet_open_impl(
+            &mgr,
+            args,
+            std::sync::Arc::new(crate::serial::ChannelSink(on_event)),
+        )
+    })
+    .await
+    .map_err(|e| format!("连接任务失败: {e}"))?
 }
 
 #[tauri::command]
