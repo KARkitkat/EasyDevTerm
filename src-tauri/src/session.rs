@@ -111,6 +111,20 @@ impl SessionManager {
     }
 }
 
+/// True once this session has been told to stop.
+///
+/// `Receiver::is_terminated()` is not this check: it only reports that the
+/// receiver was already polled to completion and stays false for a signal that
+/// was sent but never read - the IO loop would then run forever and keep the
+/// serial port / socket open after its tab was closed. A dropped sender (the
+/// manager is gone) also counts as stop.
+pub fn close_requested(rx: &mut tokio::sync::oneshot::Receiver<()>) -> bool {
+    !matches!(
+        rx.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    )
+}
+
 /// Event pushed to the frontend channel for a session.
 #[derive(Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]

@@ -11,7 +11,7 @@ use serde::Deserialize;
 use tauri::ipc::Channel;
 use tauri::State;
 
-use crate::session::{spawn_session_task, SessionKind, SessionManager, SessionTx};
+use crate::session::{close_requested, spawn_session_task, SessionKind, SessionManager};
 
 const IAC: u8 = 255;
 const DONT: u8 = 254;
@@ -149,7 +149,7 @@ pub async fn telnet_open(
         SessionKind::Telnet,
         label,
         on_event,
-        move |id, tx, close_rx| {
+        move |id, tx, mut close_rx| {
             let _ = tx.send(r#"{"event":"state","state":"open"}"#.into());
 
             let (write_tx, write_rx) = mpsc::sync_channel::<Vec<u8>>(64);
@@ -161,7 +161,7 @@ pub async fn telnet_open(
             let mut replies = Vec::with_capacity(64);
             let reason;
             loop {
-                if close_rx.is_terminated() {
+                if close_requested(&mut close_rx) {
                     reason = "closed by user".to_string();
                     break;
                 }
@@ -175,8 +175,9 @@ pub async fn telnet_open(
                                 break;
                             }
                         }
-                        Err(mpsc::TryRecvError::Empty) => break,
-                        Err(mpsc::TryRecvError::Disconnected) => {}
+                        // Disconnected too: telnet_close retired the queue, so
+                        // there is nothing left to receive (looping would spin).
+                        Err(_) => break,
                     }
                 }
                 if let Some(r) = failed {
@@ -239,6 +240,6 @@ pub fn telnet_write(id: u32, data_base64: String) -> Result<(), String> {
 #[tauri::command]
 pub fn telnet_close(id: u32) -> bool {
     // Dropping the sender closes nothing by itself; the loop notices via
-    // SessionManager close (close_rx terminated) and tears down.
+    // SessionManager close (close_requested) and tears down.
     TELNET_REGISTRY.lock().unwrap().remove(&id).is_some()
 }

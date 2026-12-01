@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::State;
 
-use crate::session::{spawn_session_task, SessionKind, SessionManager, SessionTx};
+use crate::session::{close_requested, spawn_session_task, SessionKind, SessionManager};
 
 #[derive(Debug, Deserialize)]
 pub struct SerialOpenArgs {
@@ -99,13 +99,10 @@ fn parity_from(s: &str) -> serialport::Parity {
     }
 }
 
-/// Live session plumbing for write + close, looked up by session id.
-/// The writer thread owns the port exclusively; commands enqueue bytes and
-/// never block on the reader.
+/// Live session plumbing for writes, looked up by session id. The IO loop owns
+/// the port exclusively; commands enqueue bytes and never block on the reader.
 pub struct PortEntry {
     pub write_tx: mpsc::SyncSender<Vec<u8>>,
-    pub close: Option<tokio::sync::oneshot::Sender<()>>,
-    pub tx: SessionTx,
 }
 
 pub static PORT_REGISTRY: std::sync::LazyLock<
@@ -150,23 +147,13 @@ pub fn serial_open(
         SessionKind::Serial,
         label,
         on_event,
-        move |id, tx, close_rx| {
+        move |id, tx, mut close_rx| {
             let _ = tx.send(r#"{"event":"state","state":"open"}"#.into());
 
-            let (close_ack_tx, close_ack_rx) = std::sync::mpsc::channel::<()>();
             PORT_REGISTRY.lock().unwrap().insert(
                 id,
-                std::sync::Arc::new(std::sync::Mutex::new(PortEntry {
-                    write_tx,
-                    // Real close goes through SessionManager (drops its sender,
-                    // terminating close_rx in the loop below); store None so
-                    // serial_close's take() simply finds nothing extra to do.
-                    close: None,
-                    tx: tx.clone(),
-                })),
+                std::sync::Arc::new(std::sync::Mutex::new(PortEntry { write_tx })),
             );
-            let _ = close_ack_tx;
-            let _ = close_ack_rx;
 
             // Single IO loop: poll read with short timeout, service writes
             // between reads, check close. One thread, one owner, no lock
@@ -178,7 +165,7 @@ pub fn serial_open(
             let reason;
             loop {
                 // 1. Close?
-                if close_rx.is_terminated() {
+                if close_requested(&mut close_rx) {
                     reason = "closed by user".to_string();
                     break;
                 }
@@ -186,8 +173,9 @@ pub fn serial_open(
                 loop {
                     match write_rx.try_recv() {
                         Ok(data) => pending.push_back(data),
-                        Err(mpsc::TryRecvError::Empty) => break,
-                        Err(mpsc::TryRecvError::Disconnected) => {}
+                        // Disconnected too: serial_close retired the queue, so
+                        // there is nothing left to receive (looping would spin).
+                        Err(_) => break,
                     }
                 }
                 let mut write_failed = None;
@@ -283,17 +271,11 @@ pub fn serial_write(
         .map_err(|e| format!("队列写入失败: {}", e))
 }
 
+/// Writes into a live session stop here. The IO loop itself is stopped by
+/// `session_close`; this only retires the write queue.
 #[tauri::command]
 pub fn serial_close(id: u32) -> bool {
-    let entry = PORT_REGISTRY.lock().unwrap().remove(&id);
-    if let Some(e) = entry {
-        if let Some(sender) = e.lock().unwrap().close.take() {
-            let _ = sender.send(());
-        }
-        true
-    } else {
-        false
-    }
+    PORT_REGISTRY.lock().unwrap().remove(&id).is_some()
 }
 pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
