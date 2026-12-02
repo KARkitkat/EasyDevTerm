@@ -91,8 +91,7 @@ struct Req {
     body: Vec<u8>,
 }
 
-/// Read one HTTP request. `Connection: close` semantics: we serve exactly one
-/// request per connection. Body cap keeps a runaway client honest.
+/// Read one HTTP request off a blocking stream.
 const BODY_CAP: usize = 2 * 1024 * 1024;
 
 fn read_request(stream: &mut std::net::TcpStream) -> Option<Req> {
@@ -175,59 +174,60 @@ fn http_response(status: &str, body: &str, extra: &[(&str, &str)]) -> Vec<u8> {
     s.into_bytes()
 }
 
-/// Serve `127.0.0.1:port` until the process exits. BLOCKING: run on a
-/// dedicated thread. One thread per connection; traffic is a few small JSON
-/// posts, nothing a thread-per-conn hurts.
-pub fn serve_blocking(state: Arc<McpState>, port: u16, token: Arc<String>) {
-    let listener = match TcpListener::bind(("127.0.0.1", port)) {
-        Ok(l) => l,
-        Err(e) => {
-            log::error!("MCP: 监听 127.0.0.1:{port} 失败: {e}");
-            return;
+/// Reflects whether a listener is currently bound (drives the settings UI).
+pub static MCP_LISTENING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// One nonblocking accept attempt; spawns a worker thread on success. The
+/// watcher loop in lib.rs calls this every tick while the service is enabled.
+pub fn poll_accept(listener: &TcpListener, state: Arc<McpState>, token: &str) {
+    match listener.accept() {
+        Ok((stream, _)) => {
+            let _ = stream.set_nonblocking(false);
+            let token = token.to_string();
+            std::thread::spawn(move || handle_stream(&state, &token, stream));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+        Err(e) => log::debug!("MCP: accept error: {e}"),
+    }
+}
+
+/// Serve one connection. `Connection: close`: exactly one request per
+/// connection. Body cap keeps a runaway client honest.
+fn handle_stream(state: &Arc<McpState>, token: &str, mut stream: std::net::TcpStream) {
+    let Some(req) = read_request(&mut stream) else {
+        let _ = stream.write_all(&http_response("400 Bad Request", "{}", &[]));
+        return;
+    };
+    if !req.path.starts_with("/mcp") {
+        let _ = stream.write_all(&http_response("404 Not Found", "{}", &[]));
+        return;
+    }
+    // Optional shared secret: when set, every request must carry it.
+    if !token.is_empty()
+        && req.authorization.as_deref() != Some(&format!("Bearer {token}"))
+    {
+        let _ = stream.write_all(&http_response(
+            "401 Unauthorized",
+            "{}",
+            &[("WWW-Authenticate", "Bearer")],
+        ));
+        return;
+    }
+    let resp = match handle_conn(state, &req.body) {
+        Ok(Some(v)) => http_response("200 OK", &v.to_string(), &[]),
+        Ok(None) => http_response("202 Accepted", "", &[]),
+        Err((code, msg)) => {
+            let status = if code == -32700 || code == -32600 {
+                "400 Bad Request"
+            } else {
+                "200 OK" // JSON-RPC app errors ride on HTTP 200
+            };
+            let body = json!({ "jsonrpc": "2.0", "id": null, "error": {
+                "code": code, "message": msg } }).to_string();
+            http_response(status, &body, &[])
         }
     };
-    log::info!("MCP: listening on 127.0.0.1:{port}");
-    for conn in listener.incoming() {
-        let Ok(mut stream) = conn else { continue };
-        let state = state.clone();
-        let token = token.clone();
-        std::thread::spawn(move || {
-            let Some(req) = read_request(&mut stream) else {
-                let _ = stream.write_all(&http_response("400 Bad Request", "{}", &[]));
-                return;
-            };
-            if !req.path.starts_with("/mcp") {
-                let _ = stream.write_all(&http_response("404 Not Found", "{}", &[]));
-                return;
-            }
-            // Optional shared secret: when set, every request must carry it.
-            if !token.is_empty()
-                && req.authorization.as_deref() != Some(&format!("Bearer {token}"))
-            {
-                let _ = stream.write_all(&http_response(
-                    "401 Unauthorized",
-                    "{}",
-                    &[("WWW-Authenticate", "Bearer")],
-                ));
-                return;
-            }
-            let resp = match handle_conn(&state, &req.body) {
-                Ok(Some(v)) => http_response("200 OK", &v.to_string(), &[]),
-                Ok(None) => http_response("202 Accepted", "", &[]),
-                Err((code, msg)) => {
-                    let status = if code == -32700 || code == -32600 {
-                        "400 Bad Request"
-                    } else {
-                        "200 OK" // JSON-RPC app errors ride on HTTP 200
-                    };
-                    let body = json!({ "jsonrpc": "2.0", "id": null, "error": {
-                        "code": code, "message": msg } }).to_string();
-                    http_response(status, &body, &[])
-                }
-            };
-            let _ = stream.write_all(&resp);
-        });
-    }
+    let _ = stream.write_all(&resp);
 }
 
 /// Handle one request body. Ok(None) = notification, no response body.

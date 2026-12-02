@@ -2228,9 +2228,22 @@ export async function showSettingsPanel() {
     p.querySelector(sel).addEventListener("change", scheduleSave);
   }
   mcpPort.addEventListener("input", refreshMcpHint);
+  // status line follows the real listener state (watcher binds within ~0.1s)
+  function pollMcpStatus() {
+    if (!p.isConnected) {
+      clearInterval(mcpStatusTimer);
+      return;
+    }
+    invoke("mcp_status").then((on) => {
+      mcpStatus.textContent = on
+        ? "运行中:127.0.0.1:" + (parseInt(mcpPort.value, 10) || 7632)
+        : (p.querySelector("#st-mcp-enabled").checked ? "启动失败(看 err.log)" : "已停用。");
+    }).catch(() => {});
+  }
+  pollMcpStatus();
+  const mcpStatusTimer = setInterval(pollMcpStatus, 500);
   p.querySelector("#st-mcp-enabled").addEventListener("change", () => {
-    mcpStatus.textContent = p.querySelector("#st-mcp-enabled").checked
-      ? "启动中…(约 1 秒内生效)" : "已停用。";
+    mcpStatus.textContent = p.querySelector("#st-mcp-enabled").checked ? "启动中…" : "停止中…";
   });
   p.querySelector("#st-mcp-copy").addEventListener("click", async () => {
     try {

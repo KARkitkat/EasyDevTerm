@@ -38,39 +38,54 @@ fn devtools_toggle(window: tauri::WebviewWindow) -> Result<String, String> {
     }
 }
 
+/// Whether the MCP listener is currently bound (settings panel status line).
+#[tauri::command]
+fn mcp_status() -> bool {
+    mcp::MCP_LISTENING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[cfg(mobile)]
 tauri::mobile_entry_point!(easydevterm_app_run);
 
-/// Start/stop the MCP server thread so it matches the current settings.
-/// The thread re-checks settings every second; when enabled+port+token differ
-/// from what it last served, it rebinds. Cheap and handles every change path
-/// (settings_set is the only writer).
+/// Start/stop the MCP server so it matches the current settings. The watcher
+/// thread owns the listener: every second it re-checks settings and, when
+/// (enabled, port, token) changed, drops the old socket and rebinds. While
+/// enabled it does one nonblocking accept per tick - requests are rare, and
+/// a tick of latency (<=1s) is fine for MCP.
 fn spawn_mcp_thread(app: tauri::AppHandle) {
+    // (enabled, port, token) currently served; None = no listener.
     let mut served: Option<(bool, u16, String)> = None;
-    std::thread::spawn(move || loop {
+    let mut listener: Option<std::net::TcpListener> = None;
+    loop {
         let want = {
             let store = app.state::<settings::SettingsStore>();
             let s = store.0.lock().unwrap();
             (s.mcp_enabled, s.mcp_port, s.mcp_token.clone())
         };
-        if served != Some(want.clone()) {
-            if let Some(old) = served {
-                if old.0 {
-                    log::info!("MCP: stopping (config changed)");
-                }
-            }
+        if served.as_ref() != Some(&want) {
+            // Config changed (or first tick): tear down whatever is bound.
+            listener = None; // dropping the socket unbinds the port
+            mcp::MCP_LISTENING.store(false, std::sync::atomic::Ordering::Relaxed);
             if want.0 {
-                log::info!("MCP: starting on 127.0.0.1:{}", want.1);
-                let state = app.state::<Arc<mcp::McpState>>().inner().clone();
-                let tok = Arc::new(want.2.clone());
-                std::thread::spawn(move || {
-                    mcp::serve_blocking(state, want.1, tok);
-                });
+                match std::net::TcpListener::bind(("127.0.0.1", want.1)) {
+                    Ok(l) => {
+                        let _ = l.set_nonblocking(true);
+                        listener = Some(l);
+                        mcp::MCP_LISTENING.store(true, std::sync::atomic::Ordering::Relaxed);
+                        log::info!("MCP: listening on 127.0.0.1:{}", want.1);
+                    }
+                    Err(e) => log::error!("MCP: 监听 127.0.0.1:{} 失败: {e}", want.1),
+                }
             }
             served = Some(want.clone());
         }
-        std::thread::sleep(std::time::Duration::from_secs(1));
-    });
+        if let (Some(l), true) = (&listener, want.0) {
+            let state = app.state::<Arc<mcp::McpState>>().inner().clone();
+            let tok = served.as_ref().map(|(_, _, t)| t.as_str()).unwrap_or("");
+            mcp::poll_accept(l, state, tok);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
 }
 
 pub fn run() {
@@ -79,11 +94,12 @@ pub fn run() {
     // native dialog (download/quit) instead of Tauri's late English error.
     webview_check::ensure_or_exit();
     // Arc so the async telnet command can move it into spawn_blocking and
-    // McpState can hold the same instance.
+    // McpState can hold the same instance. McpState is managed as Arc too:
+    // the MCP watcher thread needs an owned clone for its worker threads.
     let session_mgr = Arc::new(session::SessionManager::new());
     tauri::Builder::default()
         .manage(session_mgr.clone())
-        .manage(mcp::McpState::new(session_mgr))
+        .manage(Arc::new(mcp::McpState::new(session_mgr)))
         .manage(settings::SettingsStore::load())
         .manage(tftp::TftpServer::default())
         .manage(std::sync::Arc::new(rsh::RshManager::default()))
@@ -96,6 +112,7 @@ pub fn run() {
             greet,
             app_version,
             devtools_toggle,
+            mcp_status,
             session::session_list,
             session::session_close,
             serial::serial_list,
