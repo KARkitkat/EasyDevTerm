@@ -10,9 +10,6 @@ use std::time::Duration;
 
 use serde::Serialize;
 use tauri::ipc::Channel;
-use tauri::State;
-
-use crate::session::SessionManager;
 
 #[derive(Debug, Serialize, Clone)]
 pub struct DiscoveredHost {
@@ -131,12 +128,10 @@ fn scan_port(ip: Ipv4Addr, port: u16, timeout: Duration) -> bool {
 
 #[tauri::command]
 pub async fn scan_subnet(
-    mgr: State<'_, SessionManager>,
     local_ip: Option<String>,
     port: u16,
     on_progress: Channel<String>,
 ) -> Result<(), String> {
-    let _ = mgr;
     // Which interface's /24 to sweep: explicit selection, else the primary.
     let local: Ipv4Addr = match local_ip {
         Some(s) => s.parse().map_err(|_| format!("无效的本机 IP: {s}"))?,
@@ -201,11 +196,9 @@ pub async fn scan_subnet(
 /// often have several router subnets attached) on the given port.
 #[tauri::command]
 pub async fn scan_gateways(
-    mgr: State<'_, SessionManager>,
     port: u16,
     on_progress: Channel<String>,
 ) -> Result<Vec<DiscoveredHost>, String> {
-    let _ = mgr;
     let ips = list_local_ips();
     let mut gateways = Vec::new();
     for s in &ips {
