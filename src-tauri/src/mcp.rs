@@ -176,6 +176,28 @@ fn http_response(status: &str, body: &str, extra: &[(&str, &str)]) -> Vec<u8> {
 
 /// Reflects whether a listener is currently bound (drives the settings UI).
 pub static MCP_LISTENING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The watcher's view of `mcp_enabled` - lets `mcp_status` tell "starting"
+/// (desired on, not yet bound) apart from "off".
+pub static MCP_DESIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Last bind failure message, empty when none. Cleared on the next
+/// bind/unbind attempt so the settings panel can show why the port is down.
+pub static MCP_LAST_ERROR: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// Settings-panel status: ("on" | "starting" | "off" | "failed", detail).
+/// Exposed as a command via the wrapper in lib.rs.
+pub fn mcp_status() -> (String, String) {
+    let on = MCP_LISTENING.load(std::sync::atomic::Ordering::Relaxed);
+    let desired = MCP_DESIRED.load(std::sync::atomic::Ordering::Relaxed);
+    let err = MCP_LAST_ERROR.lock().unwrap().clone();
+    let state = if on {
+        "on"
+    } else if desired {
+        if err.is_empty() { "starting" } else { "failed" }
+    } else {
+        "off"
+    };
+    (state.to_string(), err)
+}
 
 /// One nonblocking accept attempt; spawns a worker thread on success. The
 /// watcher loop in lib.rs calls this every tick while the service is enabled.

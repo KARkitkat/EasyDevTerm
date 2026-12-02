@@ -2228,20 +2228,25 @@ export async function showSettingsPanel() {
     p.querySelector(sel).addEventListener("change", scheduleSave);
   }
   mcpPort.addEventListener("input", refreshMcpHint);
-  // status line follows the real listener state (watcher binds within ~0.1s)
+  // status line follows the backend's real state machine: the watcher binds
+  // within ~0.1s of the saved settings, so "starting" only shows briefly
   function pollMcpStatus() {
     if (!p.isConnected) {
       clearInterval(mcpStatusTimer);
       return;
     }
-    invoke("mcp_status").then((on) => {
-      mcpStatus.textContent = on
-        ? "运行中:127.0.0.1:" + (parseInt(mcpPort.value, 10) || 7632)
-        : (p.querySelector("#st-mcp-enabled").checked ? "启动失败(看 err.log)" : "已停用。");
+    invoke("mcp_status").then(([state, err]) => {
+      const port = parseInt(mcpPort.value, 10) || 7632;
+      mcpStatus.textContent = {
+        on: `运行中:127.0.0.1:${port}`,
+        starting: "启动中…",
+        off: "已停用。",
+        failed: `启动失败:${err}`,
+      }[state] ?? "已停用。";
     }).catch(() => {});
   }
   pollMcpStatus();
-  const mcpStatusTimer = setInterval(pollMcpStatus, 500);
+  const mcpStatusTimer = setInterval(pollMcpStatus, 300);
   p.querySelector("#st-mcp-enabled").addEventListener("change", () => {
     mcpStatus.textContent = p.querySelector("#st-mcp-enabled").checked ? "启动中…" : "停止中…";
   });

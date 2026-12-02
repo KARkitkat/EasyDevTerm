@@ -40,8 +40,8 @@ fn devtools_toggle(window: tauri::WebviewWindow) -> Result<String, String> {
 
 /// Whether the MCP listener is currently bound (settings panel status line).
 #[tauri::command]
-fn mcp_status() -> bool {
-    mcp::MCP_LISTENING.load(std::sync::atomic::Ordering::Relaxed)
+fn mcp_status() -> (String, String) {
+    mcp::mcp_status()
 }
 
 #[cfg(mobile)]
@@ -69,6 +69,8 @@ fn spawn_mcp_thread(app: tauri::AppHandle) {
                 // Config changed (or first tick): tear down whatever is bound.
                 listener = None; // dropping the socket unbinds the port
                 mcp::MCP_LISTENING.store(false, std::sync::atomic::Ordering::Relaxed);
+                mcp::MCP_DESIRED.store(want.0, std::sync::atomic::Ordering::Relaxed);
+                *mcp::MCP_LAST_ERROR.lock().unwrap() = String::new();
                 if want.0 {
                     match std::net::TcpListener::bind(("127.0.0.1", want.1)) {
                         Ok(l) => {
@@ -77,7 +79,10 @@ fn spawn_mcp_thread(app: tauri::AppHandle) {
                             mcp::MCP_LISTENING.store(true, std::sync::atomic::Ordering::Relaxed);
                             log::info!("MCP: listening on 127.0.0.1:{}", want.1);
                         }
-                        Err(e) => log::error!("MCP: 监听 127.0.0.1:{} 失败: {e}", want.1),
+                        Err(e) => {
+                            *mcp::MCP_LAST_ERROR.lock().unwrap() = e.to_string();
+                            log::error!("MCP: 监听 127.0.0.1:{} 失败: {e}", want.1)
+                        }
                     }
                 }
                 served = Some(want.clone());
