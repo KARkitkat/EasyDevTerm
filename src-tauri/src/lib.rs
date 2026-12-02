@@ -48,44 +48,48 @@ fn mcp_status() -> bool {
 tauri::mobile_entry_point!(easydevterm_app_run);
 
 /// Start/stop the MCP server so it matches the current settings. The watcher
-/// thread owns the listener: every second it re-checks settings and, when
+/// thread owns the listener: every tick it re-checks settings and, when
 /// (enabled, port, token) changed, drops the old socket and rebinds. While
 /// enabled it does one nonblocking accept per tick - requests are rare, and
-/// a tick of latency (<=1s) is fine for MCP.
+/// a tick of latency (<=0.1s) is fine for MCP.
 fn spawn_mcp_thread(app: tauri::AppHandle) {
-    // (enabled, port, token) currently served; None = no listener.
-    let mut served: Option<(bool, u16, String)> = None;
-    let mut listener: Option<std::net::TcpListener> = None;
-    loop {
-        let want = {
-            let store = app.state::<settings::SettingsStore>();
-            let s = store.0.lock().unwrap();
-            (s.mcp_enabled, s.mcp_port, s.mcp_token.clone())
-        };
-        if served.as_ref() != Some(&want) {
-            // Config changed (or first tick): tear down whatever is bound.
-            listener = None; // dropping the socket unbinds the port
-            mcp::MCP_LISTENING.store(false, std::sync::atomic::Ordering::Relaxed);
-            if want.0 {
-                match std::net::TcpListener::bind(("127.0.0.1", want.1)) {
-                    Ok(l) => {
-                        let _ = l.set_nonblocking(true);
-                        listener = Some(l);
-                        mcp::MCP_LISTENING.store(true, std::sync::atomic::Ordering::Relaxed);
-                        log::info!("MCP: listening on 127.0.0.1:{}", want.1);
+    // MUST run on its own thread: the loop below never returns, and setup()
+    // calls this on the main thread - blocking there freezes the whole UI.
+    std::thread::spawn(move || {
+        // (enabled, port, token) currently served; None = no listener.
+        let mut served: Option<(bool, u16, String)> = None;
+        let mut listener: Option<std::net::TcpListener> = None;
+        loop {
+            let want = {
+                let store = app.state::<settings::SettingsStore>();
+                let s = store.0.lock().unwrap();
+                (s.mcp_enabled, s.mcp_port, s.mcp_token.clone())
+            };
+            if served.as_ref() != Some(&want) {
+                // Config changed (or first tick): tear down whatever is bound.
+                listener = None; // dropping the socket unbinds the port
+                mcp::MCP_LISTENING.store(false, std::sync::atomic::Ordering::Relaxed);
+                if want.0 {
+                    match std::net::TcpListener::bind(("127.0.0.1", want.1)) {
+                        Ok(l) => {
+                            let _ = l.set_nonblocking(true);
+                            listener = Some(l);
+                            mcp::MCP_LISTENING.store(true, std::sync::atomic::Ordering::Relaxed);
+                            log::info!("MCP: listening on 127.0.0.1:{}", want.1);
+                        }
+                        Err(e) => log::error!("MCP: 监听 127.0.0.1:{} 失败: {e}", want.1),
                     }
-                    Err(e) => log::error!("MCP: 监听 127.0.0.1:{} 失败: {e}", want.1),
                 }
+                served = Some(want.clone());
             }
-            served = Some(want.clone());
+            if let (Some(l), true) = (&listener, want.0) {
+                let state = app.state::<Arc<mcp::McpState>>().inner().clone();
+                let tok = served.as_ref().map(|(_, _, t)| t.as_str()).unwrap_or("");
+                mcp::poll_accept(l, state, tok);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        if let (Some(l), true) = (&listener, want.0) {
-            let state = app.state::<Arc<mcp::McpState>>().inner().clone();
-            let tok = served.as_ref().map(|(_, _, t)| t.as_str()).unwrap_or("");
-            mcp::poll_accept(l, state, tok);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
+    });
 }
 
 pub fn run() {
