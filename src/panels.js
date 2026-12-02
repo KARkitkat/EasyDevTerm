@@ -16,12 +16,14 @@ import {
 const main = document.getElementById("main");
 let panel = null;
 
+let panelGen = 0; // bumped on every ensurePanel: lets timers detect panel swap
 function ensurePanel(title) {
   if (!panel) {
     panel = document.createElement("div");
     panel.className = "panel";
     main.appendChild(panel);
   }
+  panelGen++;
   panel.innerHTML = `<h3></h3>`;
   panel.querySelector("h3").textContent = title;
   panel.classList.add("open");
@@ -2229,13 +2231,17 @@ export async function showSettingsPanel() {
   }
   mcpPort.addEventListener("input", refreshMcpHint);
   // status line follows the backend's real state machine: the watcher binds
-  // within ~0.1s of the saved settings, so "starting" only shows briefly
+  // within ~0.1s of the saved settings, so "starting" only shows briefly.
+  // Panel switch reuses this DOM node (innerHTML swap), so detect that via a
+  // generation marker - isConnected never turns false.
+  let mcpPanelGen = panelGen;
   function pollMcpStatus() {
-    if (!p.isConnected) {
+    if (mcpPanelGen !== panelGen) {
       clearInterval(mcpStatusTimer);
       return;
     }
     invoke("mcp_status").then(([state, err]) => {
+      if (mcpPanelGen !== panelGen) return; // replaced mid-flight
       const port = parseInt(mcpPort.value, 10) || 7632;
       mcpStatus.textContent = {
         on: `运行中:127.0.0.1:${port}`,

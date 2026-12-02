@@ -236,14 +236,22 @@ pub fn serial_open_impl(
 #[tauri::command]
 pub fn serial_open(
     mgr: State<'_, std::sync::Arc<SessionManager>>,
+    mcp: State<'_, crate::mcp::McpState>,
     args: SerialOpenArgs,
     on_event: Channel<String>,
 ) -> Result<u32, String> {
-    serial_open_impl(
-        &mgr,
-        args,
-        std::sync::Arc::new(ChannelSink(on_event)),
-    )
+    // Tee: frontend sees the stream as before; MCP mirror makes the session
+    // readable by AI clients (session_read) too.
+    let mirror = crate::mcp::McpSession::new();
+    let sink = std::sync::Arc::new(crate::mcp::TeeSink {
+        channel: ChannelSink(on_event),
+        mirror: mirror.clone(),
+    });
+    let id = serial_open_impl(&mgr, args, sink);
+    if let Ok(id) = id {
+        mcp.mirror_insert(id, mirror);
+    }
+    id
 }
 
 /// base64 helpers shared by all transports.

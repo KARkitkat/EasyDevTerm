@@ -220,18 +220,26 @@ pub fn telnet_open_impl(
 #[tauri::command]
 pub async fn telnet_open(
     mgr: State<'_, std::sync::Arc<SessionManager>>,
+    mcp: State<'_, std::sync::Arc<crate::mcp::McpState>>,
     args: TelnetOpenArgs,
     on_event: Channel<String>,
 ) -> Result<u32, String> {
     // The GUI command is async on the main thread: keep the blocking connect
-    // off it by running the whole impl on a blocking worker.
+    // off it by running the whole impl on a blocking worker. Tee sink so the
+    // MCP mirror also sees the stream (AI can session_read GUI sessions).
     let mgr = mgr.inner().clone();
+    let mirror = crate::mcp::McpSession::new();
+    let mcp_state = mcp.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        telnet_open_impl(
-            &mgr,
-            args,
-            std::sync::Arc::new(crate::serial::ChannelSink(on_event)),
-        )
+        let sink = std::sync::Arc::new(crate::mcp::TeeSink {
+            channel: crate::serial::ChannelSink(on_event),
+            mirror: mirror.clone(),
+        });
+        let id = telnet_open_impl(&mgr, args, sink);
+        if let Ok(id) = id {
+            mcp_state.mirror_insert(id, mirror);
+        }
+        id
     })
     .await
     .map_err(|e| format!("连接任务失败: {e}"))?

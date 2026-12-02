@@ -11,8 +11,9 @@ use std::time::Duration;
 
 use serde_json::json;
 
+pub use crate::mcp_core::McpSession;
 use crate::mcp_core::{
-    arg_u64, handle_rpc, wait_for_output, McpSession, ToolBackend, READ_TIMEOUT_CAP_MS,
+    arg_u64, handle_rpc, wait_for_output, ToolBackend, READ_TIMEOUT_CAP_MS,
 };
 use crate::serial::{base64_decode, base64_encode, EventSink};
 use crate::session::{SessionManager, SessionState};
@@ -36,7 +37,7 @@ impl McpState {
         self.sessions.lock().unwrap().get(&id).cloned()
     }
 
-    fn mirror_insert(&self, id: u32, s: McpSession) {
+    pub fn mirror_insert(&self, id: u32, s: McpSession) {
         self.sessions.lock().unwrap().insert(id, s);
     }
 }
@@ -47,21 +48,19 @@ pub struct MirrorSink {
     pub sess: McpSession,
 }
 
+/// Parse a sink event message (double-JSON-encoded by Channel) into its
+/// event object.
+fn parse_event(msg: &str) -> Option<serde_json::Value> {
+    let inner: serde_json::Value = serde_json::from_str(msg).ok()?;
+    match inner {
+        serde_json::Value::String(s) => serde_json::from_str(&s).ok(),
+        v => Some(v),
+    }
+}
+
 impl EventSink for MirrorSink {
     fn send(&self, msg: String) {
-        // Channel<String> serializes as a JSON string, so strip one level of
-        // quoting to get the event JSON.
-        let inner: serde_json::Value = match serde_json::from_str(&msg) {
-            Ok(v) => v,
-            Err(_) => return,
-        };
-        let ev: serde_json::Value = match inner {
-            serde_json::Value::String(s) => match serde_json::from_str(&s) {
-                Ok(v) => v,
-                Err(_) => return,
-            },
-            v => v,
-        };
+        let Some(ev) = parse_event(&msg) else { return };
         match ev.get("event").and_then(|v| v.as_str()) {
             Some("data") => {
                 if let Some(b64) = ev.get("bytes").and_then(|v| v.as_str()) {
@@ -80,6 +79,40 @@ impl EventSink for MirrorSink {
                 }
             }
             _ => {}
+        }
+    }
+}
+
+/// GUI path: forward everything to the frontend Channel AND feed the MCP
+/// mirror, so sessions opened in the UI are readable by AI clients too.
+pub struct TeeSink {
+    pub channel: crate::serial::ChannelSink,
+    pub mirror: McpSession,
+}
+
+impl EventSink for TeeSink {
+    fn send(&self, msg: String) {
+        self.channel.send(msg.clone());
+        if let Some(ev) = parse_event(&msg) {
+            match ev.get("event").and_then(|v| v.as_str()) {
+                Some("data") => {
+                    if let Some(b64) = ev.get("bytes").and_then(|v| v.as_str()) {
+                        if let Some(bytes) = base64_decode(b64) {
+                            self.mirror.push_data(&bytes);
+                        }
+                    }
+                }
+                Some("state") => {
+                    let state = ev.get("state").and_then(|v| v.as_str()).unwrap_or("");
+                    let reason = ev.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+                    match state {
+                        "open" => self.mirror.set_state("open", ""),
+                        "closed" | "error" => self.mirror.set_state(state, reason),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
         }
     }
 }
