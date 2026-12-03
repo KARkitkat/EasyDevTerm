@@ -162,3 +162,13 @@ input, textarea { user-select: text; }
 /* goto input matches the findbar inputs; cancel is the outlined variant */
 .ed-goto { flex: none !important; width: 90px; }
 .ed-cancel { background: transparent !important; color: var(--accent) !important; border: 1px solid var(--accent) !important; }
+
+/* App-wide thin dark scrollbar (terminal viewport, MCP hint textarea,
+   editor textarea, dialogs - anywhere the default light bar leaked).
+   Same family as the UI: dark track, gray rounded thumb, accent on hover. */
+*::-webkit-scrollbar { width: 8px; height: 8px; }
+*::-webkit-scrollbar-track { background: transparent; }
+*::-webkit-scrollbar-thumb { background: var(--border); border-radius: 4px; }
+*::-webkit-scrollbar-thumb:hover { background: var(--accent); }
+*::-webkit-scrollbar-corner { background: transparent; }
+* { scrollbar-width: thin; scrollbar-color: var(--border) transparent; }

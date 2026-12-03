@@ -635,8 +635,8 @@ export async function showTftpPanel() {
     </div>
     <datalist id="rb-hosts">${telnetIps.map((ip) => `<option value="${ip}">`).join("")}</datalist>
     <div class="row" id="rb-user-row">
-      <input id="rb-user" value="${settings.telnet_user ?? "root"}" placeholder="用户名" style="flex:1" />
-      <input id="rb-pass" value="${settings.telnet_password ?? ""}" placeholder="密码(手动填写)" style="flex:1" />
+      <input id="rb-user" value="" placeholder="用户名(空=用自动登录设置)" style="flex:1" />
+      <input id="rb-pass" value="" placeholder="密码(空=用自动登录设置;改后点连接仅本次有效)" style="flex:1" />
     </div>
     <p class="muted" id="rb-status">连接后显示目录(初始为登录目录)</p>
     <div class="row" id="rb-path-row" style="display:none">
@@ -698,8 +698,9 @@ export async function showTftpPanel() {
   function rshArgs() {
     const host = p.querySelector("#rb-host").value.trim();
     const port = parseInt(p.querySelector("#rb-port").value, 10) || 23;
-    // Fall back to the auto-login credentials for this device (same rules the
-    // terminal sessions use) when the user left the fields empty.
+    // Precedence: what the user typed in this panel (session-only, never
+    // saved) -> auto-login credentials for this device (same rules the
+    // terminal sessions use) -> saved telnet_user/password -> "root".
     let user = p.querySelector("#rb-user").value.trim();
     let password = p.querySelector("#rb-pass").value;
     if (!user || !password) {
@@ -709,14 +710,9 @@ export async function showTftpPanel() {
         if (!password) password = creds.pass || "";
       }
     }
-    return { host, port, user: user || "root", password };
-  }
-
-  async function saveRshSettings() {
-    const s = await invoke("settings_get").catch(() => ({}));
-    s.telnet_user = p.querySelector("#rb-user").value.trim();
-    s.telnet_password = p.querySelector("#rb-pass").value;
-    await invoke("settings_set", { settings: s }).catch(() => {});
+    if (!user) user = p.dataset.savedUser || "root";
+    if (!password) password = p.dataset.savedPass || "";
+    return { host, port, user, password };
   }
 
   // File-row icon buttons (stroke style, same family as the download icon).
@@ -779,7 +775,6 @@ export async function showTftpPanel() {
   p.querySelector("#rb-connect").addEventListener("click", () => doConnect());
 
   async function doConnect() {
-    saveRshSettings();
     rbStatus.textContent = "登录中…";
     try {
       const dir = await invoke("rsh_pwd", { args: rshArgs() });
@@ -2070,9 +2065,9 @@ export async function showSettingsPanel() {
         <input id="st-ui-zoom" type="range" min="50" max="200" step="25" value="${zoom < 50 ? 50 : zoom}" />
         <span id="st-ui-zoom-val" class="sc-label" style="min-width:36px;text-align:right">${zoom}%</span>
       </div>
-      <div class="row"><span class="sc-label">软件字体(px)</span><input id="st-ui-font" type="number" min="10" max="24" value="${s.ui_font_size || 13}" /></div>
+      <div class="row"><span class="sc-label">软件字体(px)</span><input id="st-ui-font" type="number" min="10" max="30" value="${s.ui_font_size || 13}" /></div>
       <div class="row"><span class="sc-label">软件文字颜色</span><input id="st-ui-fg" type="color" value="${normColor(s.ui_fg, "#d4d4d4")}" /></div>
-      <div class="row"><span class="sc-label">终端字体(px)</span><input id="st-term-font" type="number" min="9" max="32" value="${s.term_font_size || 13}" /></div>
+      <div class="row"><span class="sc-label">终端字体(px)</span><input id="st-term-font" type="number" min="5" max="50" value="${s.term_font_size || 13}" /></div>
       <div class="row"><span class="sc-label">终端文字颜色</span><input id="st-term-fg" type="color" value="${normColor(s.term_fg, "#d4d4d4")}" /></div>
       <div class="row"><span class="sc-label">终端背景色</span><input id="st-term-bg" type="color" value="${normColor(s.term_bg, "#1e1e1e")}" /></div>
       <div class="row">
@@ -2176,9 +2171,10 @@ export async function showSettingsPanel() {
       const cur = await invoke("settings_get");
       // appearance card (color pickers always hold a valid value; saved as-is)
       cur.ui_zoom = parseInt(p.querySelector("#st-ui-zoom").value, 10) || 100;
-      cur.ui_font_size = parseInt(p.querySelector("#st-ui-font").value, 10) || 0;
+      // clamp to the input ranges (typing bypasses the spinner's min/max)
+      cur.ui_font_size = Math.min(30, Math.max(10, parseInt(p.querySelector("#st-ui-font").value, 10) || 13));
       cur.ui_fg = p.querySelector("#st-ui-fg").value;
-      cur.term_font_size = parseInt(p.querySelector("#st-term-font").value, 10) || 13;
+      cur.term_font_size = Math.min(50, Math.max(5, parseInt(p.querySelector("#st-term-font").value, 10) || 13));
       cur.term_fg = p.querySelector("#st-term-fg").value;
       cur.term_bg = p.querySelector("#st-term-bg").value;
       // auto-login card

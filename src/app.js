@@ -20,3 +20,9 @@ try {
 } catch (e) {
   check.textContent = `后端 IPC 异常: ${e}`;
 }
+
+// Number inputs must not change on wheel scroll: the panel scrolls instead.
+// (Focused number inputs also steal the wheel from the container.)
+document.addEventListener("wheel",
+  (e) => { if (e.target.tagName === "INPUT" && e.target.type === "number") e.target.blur(); },
+  { passive: true });

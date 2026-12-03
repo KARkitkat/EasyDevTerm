@@ -210,7 +210,16 @@ impl RshSession {
     }
 }
 
-/// Get-or-create the cached session for an IP.
+/// Cache key for a hidden-shell session. Deliberately includes port AND
+/// credentials: the TFTP panel sends whatever the user typed (single-use,
+/// unsaved), so a change of any of them must open a NEW login instead of
+/// silently reusing the previous session (which made wrong passwords
+/// "work" — they were never used).
+fn session_key(args: &RshConnectArgs) -> String {
+    format!("{}:{}@{}:{}", args.user, args.password, args.host, args.port)
+}
+
+/// Get-or-create the cached session for a user@host:port.
 fn with_session<T>(
     mgr: &RshManager,
     args: &RshConnectArgs,
@@ -218,12 +227,12 @@ fn with_session<T>(
 ) -> Result<T, String> {
     {
         let mut map = mgr.sessions.lock().unwrap();
-        if let Some(s) = map.get_mut(&args.host) {
+        if let Some(s) = map.get_mut(&session_key(args)) {
             match f(s) {
                 Ok(v) => return Ok(v),
                 Err(_) => {
                     // stale session: drop and reconnect below
-                    map.remove(&args.host);
+                    map.remove(&session_key(args));
                 }
             }
         }
@@ -234,7 +243,7 @@ fn with_session<T>(
         mgr.sessions
             .lock()
             .unwrap()
-            .insert(args.host.clone(), s);
+            .insert(session_key(args), s);
     }
     r
 }
