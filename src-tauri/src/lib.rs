@@ -38,6 +38,17 @@ fn devtools_toggle(window: tauri::WebviewWindow) -> Result<String, String> {
     }
 }
 
+/// Native webview zoom (settings panel's 缩放 slider). Deliberately NOT CSS
+/// `zoom`: xterm.js measures glyphs with offsetWidth (unaffected by CSS zoom)
+/// but converts mouse coords with getBoundingClientRect (affected), so text
+/// selection highlights drift off the characters at zoom != 100%. The native
+/// WebView2 zoom factor scales the whole render pipeline consistently.
+#[tauri::command]
+fn set_zoom(window: tauri::WebviewWindow, zoom: u32) -> Result<(), String> {
+    let z = (zoom as f64 / 100.0).clamp(0.5, 2.0);
+    window.set_zoom(z).map_err(|e| e.to_string())
+}
+
 /// Whether the MCP listener is currently bound (settings panel status line).
 #[tauri::command]
 fn mcp_status() -> (String, String) {
@@ -121,14 +132,20 @@ pub fn run() {
         .manage(tftp::TftpServer::default())
         .manage(std::sync::Arc::new(rsh::RshManager::default()))
         .setup(|app| {
-            let _ = app.get_webview_window("main");
+            let win = app.get_webview_window("main");
             spawn_mcp_thread(app.handle().clone());
+            // Apply the persisted UI zoom natively (see set_zoom comment).
+            if let Some(w) = win {
+                let z = app.state::<settings::SettingsStore>().0.lock().unwrap().ui_zoom;
+                let _ = w.set_zoom((z as f64 / 100.0).clamp(0.5, 2.0));
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             greet,
             app_version,
             devtools_toggle,
+            set_zoom,
             mcp_status,
             mcp_session_ids,
             session::session_list,
@@ -146,6 +163,7 @@ pub fn run() {
             discover::local_ip_toward,
             discover::pick_files,
             discover::pick_save_path,
+            discover::open_url_browser,
             settings::settings_get,
             settings::settings_set,
             settings::history_add,

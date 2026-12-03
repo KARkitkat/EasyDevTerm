@@ -1,6 +1,6 @@
 # DevTerm — 路由器开发多会话终端
 
-面向路由器/嵌入式开发的多会话终端工具:串口(COM)与 Telnet 多标签连接、TFTP 文件传输(含路由器文件浏览)、网段设备自动发现、快捷命令。Windows 便携运行,无需安装。
+面向路由器/嵌入式开发的多会话终端工具:串口(COM)与 Telnet 多标签连接、TFTP 文件传输(含路由器文件浏览)、网段设备自动发现、快捷命令、自动登录,并内置 MCP 服务器供本地 AI(如 Claude Code)直接操作设备。Windows 便携运行,无需安装。
 
 ## 功能一览
 
@@ -13,7 +13,10 @@
   - 传输记录按文件实时显示百分比进度
 - **快捷命令**:分组管理常用命令,点击发送到当前活动窗口;存储于 exe 同目录 `cmds.json`,可手工编辑
 - **自动登录**:设置面板配置账号密码,监视设备输出,出现 `login:`/`Password:` 提示符时自动输入;支持全局默认一组或按设备(COM 名 / IP:端口)指定规则,无匹配回退全局
-- **设置持久化**:`config.json`(exe 同目录)记住扫描端口、网卡、服务目录、登录凭据、自动登录、界面高度等
+- **内置 MCP 服务器**:本地回环 `127.0.0.1:7632`(默认开启,可选 Bearer token)暴露 7 个工具——列出/打开串口与 Telnet 连接、读写、关闭,与 GUI 共享同一组会话;设置面板可一键复制 AI 使用提示词,粘贴进 CLAUDE.md 等规则文件即可
+- **AI 徽标**:标签页被 AI 读写操作时亮起徽标,静默 30 秒自动熄灭;设置按钮徽标表示 MCP 服务运行中
+- **最近连接**:自动记录最近成功连接的设备(上限 20),新建连接面板点击即用存储参数重连
+- **设置持久化**:`config.json`(exe 同目录)记住扫描端口、网卡、服务目录、登录凭据、自动登录、最近连接、界面缩放/高度、MCP 开关与端口等
 
 ## 运行
 
@@ -62,12 +65,12 @@ cargo zigbuild --release     --target x86_64-pc-windows-gnu      # 正式包
 ├── env.sh                  # 工具链环境(source 后 cargo/zig 可用)
 ├── toolchain/              # 项目内自包含工具链(git 忽略,可重建)
 ├── src/                    # 前端(原生 JS,无构建)
-│   ├── app.js / ipc.js / terminals.js / panels.js / style.css
+│   ├── app.js / ipc.js / terminals.js / panels.js / autologin.js / style.css
 │   └── assets/vendor/      # xterm.js 5.5 dist(npm tgz 解包)
 ├── src-tauri/              # Rust 后端(Tauri 2)
-│   └── src/                # 10 个模块,见 docs/ARCHITECTURE.md
+│   └── src/                # 12 个模块,见 docs/ARCHITECTURE.md
 ├── tools/
-│   ├── hosttest/           # 纯逻辑单元测试(宿主跑):IAC/base64/ls 解析/TFTP 包
+│   ├── hosttest/           # 纯逻辑单元测试(宿主跑):IAC/base64/ls 解析/TFTP 包/MCP 缓冲与分发
 │   └── ptytest/            # pty 串口回环集成测试
 └── dist/                   # 分发产物(exe + dll)
 ```
@@ -76,7 +79,7 @@ cargo zigbuild --release     --target x86_64-pc-windows-gnu      # 正式包
 
 ```bash
 source env.sh
-cd tools/hosttest && cargo test --lib   # 24 项单测
+cd tools/hosttest && cargo test --lib   # 42 项单测(IAC/base64/ls 解析/TFTP 包/MCP 缓冲与分发)
 cd tools/ptytest && cargo run           # pty 回环演示
 ```
 

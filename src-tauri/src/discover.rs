@@ -357,3 +357,28 @@ fn pick_save_path_impl(default_name: String) -> String {
 fn pick_save_path_impl(_default_name: String) -> String {
     String::new()
 }
+
+/// Open a URL in the user's default browser (discover panel's per-device
+/// "open in browser" button). `cmd /c start` on Windows, xdg-open elsewhere.
+#[tauri::command]
+pub fn open_url_browser(url: String) -> Result<(), String> {
+    // only http(s) URLs - this command is reachable from the webview
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err(format!("不支持的 URL: {url}"));
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new("cmd")
+            .args(["/c", "start", "", &url])
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&url)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}

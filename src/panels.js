@@ -426,6 +426,7 @@ export async function showDiscoverPanel() {
   const settings = await invoke("settings_get").catch(() => ({}));
   const ips = await invoke("list_local_ips").catch(() => []);
   p.innerHTML = `
+    <h3>发现设备</h3>
     <div class="row">
       <select id="dv-ip">
         ${ips.map((ip) => `<option ${ip === settings.scan_local_ip ? "selected" : ""}>${ip}</option>`).join("") ||
@@ -469,7 +470,13 @@ export async function showDiscoverPanel() {
   function addHost(host, hport) {
     const el = document.createElement("div");
     el.className = "list-item discover-item";
-    el.innerHTML = `${host}:${hport} <span class="muted">telnet</span> <button class="rb-dl dv-save" title="保存到已保存列表" style="float:right"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M2.5 2.5h9L14 5v8.5a1 1 0 0 1-1 1h-10.5a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1z M5 2.5v3.5h5V2.5 M4.5 14.5v-5h7v5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></button>`;
+    el.innerHTML = `${host}:${hport} <span class="muted">telnet</span> <button class="rb-dl dv-save" title="保存到已保存列表" style="float:right"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M2.5 2.5h9L14 5v8.5a1 1 0 0 1-1 1h-10.5a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1z M5 2.5v3.5h5V2.5 M4.5 14.5v-5h7v5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></button> <button class="rb-dl dv-open" title="浏览器打开" style="float:right"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M6.5 3.5h-3a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-3M9.5 2.5h4v4M13 3 8.5 7.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></button>`;
+    el.querySelector(".dv-open").addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      invoke("open_url_browser", { url: `http://${host}` }).catch(
+        (e) => (status.textContent = String(e))
+      );
+    });
     el.addEventListener("click", async () => {
       status.textContent = `连接 ${host}…`;
       try {
@@ -629,7 +636,7 @@ export async function showTftpPanel() {
     <datalist id="rb-hosts">${telnetIps.map((ip) => `<option value="${ip}">`).join("")}</datalist>
     <div class="row" id="rb-user-row">
       <input id="rb-user" value="${settings.telnet_user ?? "root"}" placeholder="用户名" style="flex:1" />
-      <input id="rb-pass" type="password" value="${settings.telnet_password ?? ""}" placeholder="密码(手动填写)" style="flex:1" />
+      <input id="rb-pass" value="${settings.telnet_password ?? ""}" placeholder="密码(手动填写)" style="flex:1" />
     </div>
     <p class="muted" id="rb-status">连接后显示目录(初始为登录目录)</p>
     <div class="row" id="rb-path-row" style="display:none">
@@ -2092,7 +2099,7 @@ export async function showSettingsPanel() {
 
       <div id="st-al-global-body" style="${mode === "global" ? "" : "display:none"}">
         <div class="row"><input id="st-al-user" value="${escHtml(s.auto_login_user ?? "")}" placeholder="用户名,如 root" /></div>
-        <div class="row"><input id="st-al-pass" type="password" value="${escHtml(s.auto_login_pass ?? "")}" placeholder="密码" /></div>
+        <div class="row"><input id="st-al-pass" value="${escHtml(s.auto_login_pass ?? "")}" placeholder="密码" /></div>
       </div>
 
       <div id="st-al-perdev-body" style="${mode === "per_device" ? "" : "display:none"}">
@@ -2113,7 +2120,7 @@ export async function showSettingsPanel() {
       </div>
       <p class="muted">在 127.0.0.1 开一个 MCP 接口,本机的 AI 助手(Claude 等)可列出串口、开串口/Telnet 连接、收发数据、断开。仅监听本机回环地址。</p>
       <div class="row"><span class="sc-label">端口</span><input id="st-mcp-port" type="number" min="1024" max="65535" value="${s.mcp_port ?? 7632}" style="flex:1" /></div>
-      <div class="row"><span class="sc-label">令牌</span><input id="st-mcp-token" type="password" value="${escHtml(s.mcp_token ?? "")}" placeholder="留空 = 无鉴权" style="flex:1" /></div>
+      <div class="row"><span class="sc-label">令牌</span><input id="st-mcp-token" value="${escHtml(s.mcp_token ?? "")}" placeholder="留空 = 无鉴权" style="flex:1" /></div>
       <p class="muted" id="st-mcp-status">已停用。</p>
       <p class="muted" style="margin-bottom:4px">把下面的提示词复制到你的 AI 规则文件(如 CLAUDE.md / .cursorrules),AI 即知道如何操作设备:</p>
       <div class="row"><button id="st-mcp-copy" title="复制提示词到剪贴板">复制提示词</button></div>
@@ -2147,7 +2154,7 @@ export async function showSettingsPanel() {
     row.innerHTML = `
       <input class="rl-target" list="st-al-targets" value="${escHtml(rule.target)}" placeholder="设备标识" style="flex:1.4" />
       <input class="rl-user" value="${escHtml(rule.user)}" placeholder="用户名" style="flex:1" />
-      <input class="rl-pass" type="password" value="${escHtml(rule.pass)}" placeholder="密码" style="flex:1" />
+      <input class="rl-pass" value="${escHtml(rule.pass)}" placeholder="密码" style="flex:1" />
       <button class="rl-del" title="删除" style="padding:6px 8px">✕</button>
     `;
     row.querySelector(".rl-del").addEventListener("click", () => row.remove());

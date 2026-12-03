@@ -1,5 +1,6 @@
 // Session tabs + xterm.js lifecycle. One Terminal per session, created lazily
 // and kept in a map keyed by session id.
+import { invoke } from "./ipc.js";
 
 const termArea = document.getElementById("term-area");
 const tabbar = document.getElementById("tabbar");
@@ -148,11 +149,12 @@ export const termAppearance = { fontSize: 13, fg: "", bg: "" };
 /// startup and whenever the settings panel saves appearance fields.
 export function applyAppearance(ui) {
   const root = document.documentElement.style;
-  if (ui.ui_zoom && ui.ui_zoom !== 100) {
-    root.setProperty("zoom", String(ui.ui_zoom / 100));
-  } else {
-    root.removeProperty("zoom");
-  }
+  // Zoom is native (WebView2 zoom factor via set_zoom), NOT CSS `zoom`:
+  // xterm measures glyphs with offsetWidth (immune to CSS zoom) but maps
+  // mouse/selection coords with getBoundingClientRect (scaled by it), so
+  // CSS zoom made selection highlights drift off the text. The invoke is
+  // fire-and-forget: settings_set already persisted the value.
+  invoke("set_zoom", { zoom: ui.ui_zoom ?? 100 }).catch(() => {});
   root.setProperty("--ui-font-size", (ui.ui_font_size ? ui.ui_font_size : 13) + "px");
   root.setProperty("--ui-fg", ui.ui_fg || "");
   if (ui.ui_fg) root.setProperty("--fg", ui.ui_fg);
