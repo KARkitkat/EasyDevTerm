@@ -44,6 +44,14 @@ fn mcp_status() -> (String, String) {
     mcp::mcp_status()
 }
 
+/// Session ids the MCP mirror can see - the frontend badges those tabs.
+#[tauri::command]
+fn mcp_session_ids(state: tauri::State<'_, Arc<mcp::McpState>>) -> Vec<u32> {
+    let mut ids = state.session_ids();
+    ids.sort();
+    ids
+}
+
 #[cfg(mobile)]
 tauri::mobile_entry_point!(easydevterm_app_run);
 
@@ -122,6 +130,7 @@ pub fn run() {
             app_version,
             devtools_toggle,
             mcp_status,
+            mcp_session_ids,
             session::session_list,
             session::session_close,
             serial::serial_list,

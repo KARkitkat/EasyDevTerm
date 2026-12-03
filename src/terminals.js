@@ -9,6 +9,59 @@ export const sessions = new Map(); // id -> {term, fit, wrap, info, ondata}
 
 let activeId = null;
 
+/// The AI badge: two four-pointed stars (big top-right, small bottom-left)
+/// with blue-violet / teal-blue gradients. Shown on tabs an AI session is
+/// attached to, and next to the settings button while MCP is running.
+export const AI_BADGE_SVG = `<svg viewBox="0 0 16 16" width="14" height="14" class="ai-badge">
+  <defs>
+    <linearGradient class="aiG1" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#4f9cf9"/><stop offset="100%" stop-color="#9d6bff"/>
+    </linearGradient>
+    <linearGradient class="aiG2" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#5eead4"/><stop offset="100%" stop-color="#4f9cf9"/>
+    </linearGradient>
+  </defs>
+  <path d="M10.5 2 L11.4 6.1 L15.5 7 L11.4 7.9 L10.5 12 L9.6 7.9 L5.5 7 L9.6 6.1 Z" class="fillG1"/>
+  <path d="M4 8.5 L4.7 11.3 L7.5 12 L4.7 12.7 L4 15.5 L3.3 12.7 L0.5 12 L3.3 11.3 Z" class="fillG2"/>
+</svg>`;
+
+/// Set (on) or clear (off) the AI badge on a session's tab. Gradient ids must
+/// be unique per SVG instance or browsers share the first definition - the
+/// class-based CSS below sidesteps ids entirely (svg needs an xmlns-free
+/// inline fill via CSS: fill uses the gradient by reference, so we build with
+/// unique ids instead).
+export function setAiBadge(id, on) {
+  const s = sessions.get(id);
+  if (!s || s.aiBadged === on) return;
+  s.aiBadged = on;
+  const existing = s.tab.querySelector(".ai-badge");
+  if (!on) {
+    existing?.remove();
+    return;
+  }
+  if (existing) return;
+  const uid = `aig${id}`;
+  const svg = AI_BADGE_SVG
+    .replace('class="ai-badge"', `class="ai-badge" title="此会话正被 AI 操作"`)
+    .replaceAll('class="aiG1"', `id="${uid}g1"`)
+    .replaceAll('class="aiG2"', `id="${uid}g2"`)
+    .replaceAll('class="fillG1"', `fill="url(#${uid}g1)"`)
+    .replaceAll('class="fillG2"', `fill="url(#${uid}g2)"`);
+  s.tab.insertAdjacentHTML("afterbegin", svg);
+}
+
+/// Poll the backend mirror table and keep badges in sync. Called from
+/// panels.js init alongside the settings-button badge poll.
+export function pollAiBadges(invoke) {
+  invoke("mcp_session_ids").then((ids) => {
+    const set = new Set(ids);
+    for (const [id, s] of sessions) {
+      setAiBadge(id, set.has(id));
+    }
+    document.dispatchEvent(new CustomEvent("mcp-session-ids", { detail: ids }));
+  }).catch(() => {});
+}
+
 export function getActiveSession() {
   return activeId != null ? sessions.get(activeId) : null;
 }

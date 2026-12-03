@@ -13,9 +13,10 @@ use serde_json::json;
 
 pub use crate::mcp_core::McpSession;
 use crate::mcp_core::{
-    arg_u64, handle_rpc, wait_for_output, ToolBackend, READ_TIMEOUT_CAP_MS,
+    arg_u64, handle_rpc, normalize_newlines, read_advance, strip_ansi, ToolBackend,
+    READ_TIMEOUT_CAP_MS,
 };
-use crate::serial::{base64_decode, base64_encode, EventSink};
+use crate::serial::{base64_decode, EventSink};
 use crate::session::{SessionManager, SessionState};
 
 /// Everything a tool call can touch: the app's session manager plus the
@@ -31,6 +32,18 @@ impl McpState {
             mgr,
             sessions: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Session ids with recent AI activity (touched within the decay
+    /// window). The frontend badges those tabs; silence lets them fade.
+    pub fn session_ids(&self) -> Vec<u32> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, s)| s.is_active())
+            .map(|(id, _)| *id)
+            .collect()
     }
 
     fn mirror(&self, id: u32) -> Option<McpSession> {
@@ -321,11 +334,28 @@ fn not_found(id: u32) -> String {
 }
 
 impl<'a> ToolBackend for ToolDispatch<'a> {
-    fn serial_list(&self) -> Result<serde_json::Value, String> {
-        Ok(serde_json::to_value(crate::serial::serial_list()).unwrap())
+    fn serial_list(&self) -> Result<String, String> {
+        let ports = crate::serial::serial_list();
+        // One port per line: NAME  kind  desc  vid/pid(十六进制)
+        let mut out = String::new();
+        for p in ports {
+            out.push_str(&p.name);
+            out.push_str("  ");
+            out.push_str(&p.kind);
+            if let Some(d) = &p.desc {
+                out.push_str("  ");
+                out.push_str(d);
+            }
+            if let (Some(v), Some(pd)) = (p.vid, p.pid) {
+                out.push_str(&format!("  vid={v:04x} pid={pd:04x}"));
+            }
+            out.push('\n');
+        }
+        // Trailing newline is noise for a single item; trim once.
+        Ok(out.trim_end().to_string())
     }
 
-    fn serial_open(&self, args: &serde_json::Value) -> Result<serde_json::Value, String> {
+    fn serial_open(&self, args: &serde_json::Value) -> Result<String, String> {
         let port = args
             .get("port")
             .and_then(|v| v.as_str())
@@ -340,18 +370,14 @@ impl<'a> ToolBackend for ToolDispatch<'a> {
         });
         let a: crate::serial::SerialOpenArgs = serde_json::from_value(parsed)
             .map_err(|e| format!("bad args: {e}"))?;
-        let label = a
-            .label
-            .clone()
-            .unwrap_or_else(|| format!("{} @ {}", a.port, a.baud_rate));
         let sink = Arc::new(MirrorSink { sess: McpSession::new() });
         let sess = sink.sess.clone();
         let id = crate::serial::serial_open_impl(&self.state.mgr, a, sink)?;
         self.state.mirror_insert(id, sess);
-        Ok(json!({ "session_id": id, "label": label }))
+        Ok(format!("session_id={id}"))
     }
 
-    fn telnet_open(&self, args: &serde_json::Value) -> Result<serde_json::Value, String> {
+    fn telnet_open(&self, args: &serde_json::Value) -> Result<String, String> {
         let host = args
             .get("host")
             .and_then(|v| v.as_str())
@@ -363,42 +389,37 @@ impl<'a> ToolBackend for ToolDispatch<'a> {
         });
         let a: crate::telnet::TelnetOpenArgs =
             serde_json::from_value(parsed).map_err(|e| format!("bad args: {e}"))?;
-        let label = a
-            .label
-            .clone()
-            .unwrap_or_else(|| format!("telnet {}", a.host));
         let sink = Arc::new(MirrorSink { sess: McpSession::new() });
         let sess = sink.sess.clone();
         // Blocking connect (up to 5s): tool calls come from our HTTP worker
         // threads, dedicated per connection, so a bounded block here is fine.
         let id = crate::telnet::telnet_open_impl(&self.state.mgr, a, sink)?;
         self.state.mirror_insert(id, sess);
-        Ok(json!({ "session_id": id, "label": label }))
+        Ok(format!("session_id={id}"))
     }
 
-    fn session_list(&self) -> Result<serde_json::Value, String> {
+    fn session_list(&self) -> Result<String, String> {
         let infos = self.state.mgr.list();
-        let out: Vec<_> = infos
-            .iter()
-            .map(|i| {
-                let st = match i.state {
-                    SessionState::Connecting => "connecting",
-                    SessionState::Open => "open",
-                    SessionState::Closed => "closed",
-                    SessionState::Error => "error",
-                };
-                json!({
-                    "id": i.id,
-                    "kind": i.kind,
-                    "label": i.label,
-                    "state": st,
-                })
-            })
-            .collect();
-        Ok(json!(out))
+        // One session per line: ID  kind  label  state
+        let mut out = String::new();
+        for i in infos {
+            let st = match i.state {
+                SessionState::Connecting => "connecting",
+                SessionState::Open => "open",
+                SessionState::Closed => "closed",
+                SessionState::Error => "error",
+            };
+            let kind = match i.kind {
+                crate::session::SessionKind::Serial => "serial",
+                crate::session::SessionKind::Telnet => "telnet",
+                crate::session::SessionKind::Ssh => "ssh",
+            };
+            out.push_str(&format!("{}  {kind}  {}  {st}\n", i.id, i.label));
+        }
+        Ok(out.trim_end().to_string())
     }
 
-    fn session_write(&self, args: &serde_json::Value) -> Result<serde_json::Value, String> {
+    fn session_write(&self, args: &serde_json::Value) -> Result<String, String> {
         let id = arg_u64(args, "id").ok_or("missing id")? as u32;
         let data: Vec<u8> = if let Some(b64) = args.get("data_base64").and_then(|v| v.as_str()) {
             base64_decode(b64).ok_or("bad base64")?
@@ -426,36 +447,55 @@ impl<'a> ToolBackend for ToolDispatch<'a> {
                 .write_tx
                 .try_send(data)
                 .map_err(|e| format!("队列写入失败: {e}"))?;
-            return Ok(json!({ "ok": true }));
+            self.state.mirror(id).map(|m| m.mark_touched());
+            return Ok("ok".into());
         }
         let q = crate::telnet::TELNET_REGISTRY.lock().unwrap().get(&id).cloned();
         if let Some(tx) = q {
             tx.try_send(data).map_err(|e| format!("队列写入失败: {e}"))?;
-            return Ok(json!({ "ok": true }));
+            self.state.mirror(id).map(|m| m.mark_touched());
+            return Ok("ok".into());
         }
         Err(not_found(id))
     }
 
-    fn session_read(&self, args: &serde_json::Value) -> Result<serde_json::Value, String> {
+    fn session_read(&self, args: &serde_json::Value) -> Result<String, String> {
         let id = arg_u64(args, "id").ok_or("missing id")? as u32;
         let timeout_ms = arg_u64(args, "timeout_ms")
             .unwrap_or(1000)
             .min(READ_TIMEOUT_CAP_MS);
-        let after = arg_u64(args, "after").unwrap_or(0);
+        // Omitted after: resume from the server-side cursor (auto-advance).
+        let after = arg_u64(args, "after");
         let sess = self.state.mirror(id).ok_or_else(|| not_found(id))?;
-        let snap = wait_for_output(&sess, after, Duration::from_millis(timeout_ms));
-        let (offset, skipped, bytes) = snap.read_from(after);
-        Ok(json!({
-            "bytes_b64": base64_encode(&bytes),
-            "text": String::from_utf8_lossy(&bytes),
-            "offset": offset,
-            "skipped": skipped,
-            "state": snap.state,
-            "reason": snap.close_reason,
-        }))
+        let (snap, bytes) = read_advance(&sess, after, Duration::from_millis(timeout_ms));
+        // A read counts as "touched" once it returned any bytes; empty reads
+        // (probing) leave the badge off.
+        if !bytes.is_empty() {
+            sess.mark_touched();
+        }
+        // Cleanup for AI consumption: ANSI off, CRLF -> LF, lossy UTF-8.
+        let mut text = normalize_newlines(&strip_ansi(&bytes));
+        // Conditional footnotes: only when something noteworthy happened.
+        if snap.state == "closed" || snap.state == "error" {
+            let reason = if snap.close_reason.is_empty() { "unknown" } else { &snap.close_reason };
+            text.push_str(&format!("\n[devterm: session {} ({reason})]", snap.state));
+        }
+        if snap.dropped > 0 && after.is_none() {
+            // The cursor was sitting before the window start: this read
+            // skipped bytes. After-an-explicit-after callers asked for a
+            // specific range and know their own position.
+            let window_start = snap.total - snap.len() as u64;
+            if snap.cursor > window_start || after.is_some() {
+                text.push_str(&format!(
+                    "\n[devterm: skipped {} bytes (buffer cap)]",
+                    snap.dropped
+                ));
+            }
+        }
+        Ok(text)
     }
 
-    fn session_close(&self, args: &serde_json::Value) -> Result<serde_json::Value, String> {
+    fn session_close(&self, args: &serde_json::Value) -> Result<String, String> {
         let id = arg_u64(args, "id").ok_or("missing id")? as u32;
         // Retire write queues first (same order as the GUI path), then tell
         // the IO loop to stop; the loop's final state event marks the mirror
@@ -464,6 +504,10 @@ impl<'a> ToolBackend for ToolDispatch<'a> {
         crate::serial::PORT_REGISTRY.lock().unwrap().remove(&id);
         crate::telnet::TELNET_REGISTRY.lock().unwrap().remove(&id);
         let closed = self.state.mgr.close(id);
-        Ok(json!({ "ok": true, "closed": closed }))
+        if closed {
+            Ok("ok".into())
+        } else {
+            Ok(format!("ok (session {id} already gone)"))
+        }
     }
 }

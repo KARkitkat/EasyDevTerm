@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 pub const SESSION_BUF_CAP: usize = 256 * 1024;
 /// Hard bound for a session_read wait, whatever the caller asked for.
 pub const READ_TIMEOUT_CAP_MS: u64 = 10_000;
+/// The tab AI badge decays this long after the last AI operation.
+pub const AI_ACTIVITY_TIMEOUT_MS: u64 = 30_000;
 
 /// Buffered output of one live session, plus its state as seen by MCP.
 /// Readers wait on the condvar; the channel pump pushes and notifies.
@@ -18,6 +20,8 @@ pub const READ_TIMEOUT_CAP_MS: u64 = 10_000;
 /// Offsets are ABSOLUTE: `total` counts every byte ever pushed, drops from
 /// the front don't shift it. A reader passes `after` = last seen absolute
 /// end; if that data was already dropped it gets what remains plus `skipped`.
+/// `cursor` is the server-side read position: a read that omits `after`
+/// resumes from it and advances it, so AI callers need no bookkeeping.
 #[derive(Clone)]
 pub struct SessionBuffer {
     bytes: VecDeque<u8>,
@@ -25,6 +29,15 @@ pub struct SessionBuffer {
     pub dropped: u64,
     /// Total bytes ever pushed (absolute end offset).
     pub total: u64,
+    /// Server-side read position (absolute); advances on after-less reads.
+    pub cursor: u64,
+    /// Set when the AI actually touched this session (read past empty or
+    /// wrote). The GUI badges only touched sessions - merely being visible
+    /// to MCP doesn't count.
+    pub touched: bool,
+    /// When `touched` was last set (millis, runtime-relative). The GUI lets
+    /// the badge decay after AI_ACTIVITY_TIMEOUT_MS of silence.
+    pub touched_at_ms: u64,
     /// "connecting" | "open" | "closed" | "error"
     pub state: String,
     /// Why the session ended, when state left open/connecting.
@@ -37,6 +50,9 @@ impl Default for SessionBuffer {
             bytes: VecDeque::new(),
             dropped: 0,
             total: 0,
+            cursor: 0,
+            touched: false,
+            touched_at_ms: 0,
             state: "connecting".into(),
             close_reason: String::new(),
         }
@@ -102,9 +118,33 @@ impl McpSession {
         cv.notify_all();
     }
 
+    /// Mark that the AI actually interacted (badge semantics).
+    pub fn mark_touched(&self) {
+        let mut b = self.inner.0.lock().unwrap();
+        b.touched = true;
+        b.touched_at_ms = now_ms();
+    }
+
+    pub fn is_touched(&self) -> bool {
+        self.inner.0.lock().unwrap().touched
+    }
+
+    /// Touched AND the last touch is within the decay window. The frontend
+    /// polls this to show/hide the tab AI badge.
+    pub fn is_active(&self) -> bool {
+        let b = self.inner.0.lock().unwrap();
+        b.touched && now_ms().saturating_sub(b.touched_at_ms) <= AI_ACTIVITY_TIMEOUT_MS
+    }
+
     fn snapshot(&self) -> SessionBuffer {
         self.inner.0.lock().unwrap().clone()
     }
+}
+
+/// Milliseconds since the first call (process-lifetime monotonic clock).
+fn now_ms() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
 }
 
 /// Wait until output past `after` exists or the deadline passes, then return
@@ -126,16 +166,125 @@ pub fn wait_for_output(sess: &McpSession, after: u64, timeout: Duration) -> Sess
     }
 }
 
+/// Read pending output for the AI: when `after` is None, read from the
+/// server-side cursor and advance it (the common case - no bookkeeping for
+/// the caller); with an explicit `after`, read from there and leave the
+/// cursor alone (replay). Returns the snapshot BEFORE the read plus the raw
+/// bytes; text cleanup happens outside the lock.
+pub fn read_advance(sess: &McpSession, after: Option<u64>, timeout: Duration) -> (SessionBuffer, Vec<u8>) {
+    let (lock, cv) = &*sess.inner;
+    let deadline = Instant::now() + timeout;
+    let mut guard = lock.lock().unwrap();
+    // Wait for data beyond the effective read start (cursor or explicit).
+    let mut effective = after.unwrap_or_else(|| guard.cursor);
+    loop {
+        if guard.total > effective || guard.state == "closed" || guard.state == "error" {
+            break;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let _ = cv.wait_timeout(guard, deadline - now).unwrap();
+        guard = lock.lock().unwrap();
+        effective = after.unwrap_or_else(|| guard.cursor);
+    }
+    let snap_start = guard.total - guard.len() as u64;
+    let start = effective.max(snap_start);
+    if start >= guard.total {
+        if after.is_none() {
+            guard.cursor = guard.total;
+        }
+        return (guard.clone(), Vec::new());
+    }
+    let skip = (start - snap_start) as usize;
+    let take = guard.len() - skip;
+    let bytes: Vec<u8> = guard.bytes.iter().skip(skip).take(take).copied().collect();
+    if after.is_none() {
+        guard.cursor = guard.total;
+    }
+    (guard.clone(), bytes)
+}
+
+/// Strip ANSI escape sequences: CSI (ESC[...final), OSC (ESC]...BEL or
+/// ESC\), and two-byte ESC sequences. Text bytes pass through untouched.
+pub fn strip_ansi(input: &[u8]) -> Vec<u8> {
+    const ESC: u8 = 0x1b;
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        if input[i] != ESC {
+            out.push(input[i]);
+            i += 1;
+            continue;
+        }
+        // Escape sequence; consume it without emitting.
+        let Some(&next) = input.get(i + 1) else { break };
+        match next {
+            b'[' => {
+                // CSI: ESC [ params(0x30-0x3f) intermediates(0x20-0x2f) final(0x40-0x7e)
+                let mut j = i + 2;
+                while j < input.len() && !(0x40..=0x7e).contains(&input[j]) {
+                    j += 1;
+                }
+                i = (j + 1).min(input.len());
+            }
+            b']' => {
+                // OSC: terminated by BEL or ESC \
+                let mut j = i + 2;
+                while j < input.len() {
+                    if input[j] == 0x07 {
+                        j += 1;
+                        break;
+                    }
+                    if input[j] == ESC && input.get(j + 1) == Some(&b'\\') {
+                        j += 2;
+                        break;
+                    }
+                    j += 1;
+                }
+                i = j;
+            }
+            _ => {
+                // Two-byte sequence (ESC 7, ESC (, ESC M, ...): drop ESC+one.
+                i += 2;
+            }
+        }
+    }
+    out
+}
+
+/// Normalize line endings for AI consumption: CRLF -> LF, lone CR dropped.
+pub fn normalize_newlines(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        match input[i] {
+            b'\r' if input.get(i + 1) == Some(&b'\n') => {
+                out.push('\n');
+                i += 2;
+            }
+            b'\r' => i += 1,
+            b => {
+                out.push(b as char);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
 /// What the JSON-RPC layer can call, implemented for real in mcp.rs and by a
-/// fake in hosttest. Args/results are raw JSON so this file stays schema-free.
+/// fake in hosttest. Ok(String) is the final content text verbatim (plain
+/// text for the AI, no JSON wrapping); Err is a human-readable failure.
 pub trait ToolBackend {
-    fn serial_list(&self) -> Result<serde_json::Value, String>;
-    fn serial_open(&self, args: &serde_json::Value) -> Result<serde_json::Value, String>;
-    fn telnet_open(&self, args: &serde_json::Value) -> Result<serde_json::Value, String>;
-    fn session_list(&self) -> Result<serde_json::Value, String>;
-    fn session_write(&self, args: &serde_json::Value) -> Result<serde_json::Value, String>;
-    fn session_read(&self, args: &serde_json::Value) -> Result<serde_json::Value, String>;
-    fn session_close(&self, args: &serde_json::Value) -> Result<serde_json::Value, String>;
+    fn serial_list(&self) -> Result<String, String>;
+    fn serial_open(&self, args: &serde_json::Value) -> Result<String, String>;
+    fn telnet_open(&self, args: &serde_json::Value) -> Result<String, String>;
+    fn session_list(&self) -> Result<String, String>;
+    fn session_write(&self, args: &serde_json::Value) -> Result<String, String>;
+    fn session_read(&self, args: &serde_json::Value) -> Result<String, String>;
+    fn session_close(&self, args: &serde_json::Value) -> Result<String, String>;
 }
 
 /// JSON-RPC error object.
@@ -243,7 +392,7 @@ pub fn tools_schema() -> Vec<serde_json::Value> {
         ),
         schema(
             "session_write",
-            "向会话写数据。给 data_text 发文本(append_newline=false 不追加换行),或 data_base64 发原始字节",
+            "向会话写数据。data_text 发文本(默认末尾补 \\r\\n,append_newline=false 不补),data_base64 发原始字节。返回 ok",
             serde_json::json!({
                 "id": { "type": "integer", "description": "会话 id" },
                 "data_text": { "type": "string", "description": "要发送的文本" },
@@ -254,11 +403,11 @@ pub fn tools_schema() -> Vec<serde_json::Value> {
         ),
         schema(
             "session_read",
-            "读取会话输出(阻塞等待新数据直到 timeout_ms)。返回 bytes_b64/text/offset/skipped,offset 传给下次调用的 after。发送命令后调用它拿设备回显",
+            "读取会话新输出,返回纯文本(ANSI 转义已剥离,CRLF 已规整为 LF)。空文本=无新数据。省略 after:从上次读取处继续(服务端记游标);after=0 回放全部;显式 after 从该绝对位置读。会话关闭或缓冲丢弃时末尾附 [devterm: ...] 一行。发命令后调用它拿设备回显",
             serde_json::json!({
                 "id": { "type": "integer", "description": "会话 id" },
                 "timeout_ms": { "type": "integer", "description": "最长等待毫秒数,默认 1000,上限 10000" },
-                "after": { "type": "integer", "description": "上次返回的 offset,只取其后的新数据" },
+                "after": { "type": "integer", "description": "省略则续读;显式传绝对偏移用于回放" },
             }),
             &["id"],
         ),
@@ -307,10 +456,13 @@ fn handle_tools_call(
         other => return Err(rpc_error(-32602, &format!("unknown tool: {other}"))),
     };
     match result {
-        Ok(v) => Ok(serde_json::json!({
-            "content": [{ "type": "text", "text": v.to_string() }],
-            "isError": false,
-        })),
+        Ok(v) => {
+            // Plain text straight into content; isError defaults to false in
+            // the protocol, so omit it on success to save context tokens.
+            Ok(serde_json::json!({
+                "content": [{ "type": "text", "text": v }],
+            }))
+        }
         Err(msg) => Ok(serde_json::json!({
             "content": [{ "type": "text", "text": msg }],
             "isError": true,
@@ -427,27 +579,27 @@ mod tests {
         }
     }
     impl ToolBackend for FakeBackend {
-        fn serial_list(&self) -> Result<serde_json::Value, String> {
+        fn serial_list(&self) -> Result<String, String> {
             self.calls.lock().unwrap().push("serial_list".into());
-            if self.fail { Err("no ports".into()) } else { Ok(serde_json::json!([{ "name": "COM4" }])) }
+            if self.fail { Err("no ports".into()) } else { Ok("COM4  usb  USB-SERIAL CH340".into()) }
         }
-        fn serial_open(&self, args: &serde_json::Value) -> Result<serde_json::Value, String> {
+        fn serial_open(&self, args: &serde_json::Value) -> Result<String, String> {
             self.calls.lock().unwrap().push(format!("serial_open {}", args["port"]));
-            Ok(serde_json::json!({ "session_id": 7 }))
+            Ok("session_id=7".into())
         }
-        fn telnet_open(&self, _args: &serde_json::Value) -> Result<serde_json::Value, String> {
+        fn telnet_open(&self, _args: &serde_json::Value) -> Result<String, String> {
             unimplemented!()
         }
-        fn session_list(&self) -> Result<serde_json::Value, String> {
+        fn session_list(&self) -> Result<String, String> {
             unimplemented!()
         }
-        fn session_write(&self, _args: &serde_json::Value) -> Result<serde_json::Value, String> {
+        fn session_write(&self, _args: &serde_json::Value) -> Result<String, String> {
             unimplemented!()
         }
-        fn session_read(&self, _args: &serde_json::Value) -> Result<serde_json::Value, String> {
+        fn session_read(&self, _args: &serde_json::Value) -> Result<String, String> {
             unimplemented!()
         }
-        fn session_close(&self, _args: &serde_json::Value) -> Result<serde_json::Value, String> {
+        fn session_close(&self, _args: &serde_json::Value) -> Result<String, String> {
             unimplemented!()
         }
     }
@@ -487,11 +639,13 @@ mod tests {
     fn rpc_call_dispatch_and_content_wrap() {
         let b = FakeBackend::new();
         let v = handle_rpc(&b, "tools/call", serde_json::json!({"name": "serial_list"})).unwrap();
-        assert_eq!(v["isError"], false);
+        // Success: plain text straight into content, isError omitted (protocol
+        // default false) to save context tokens.
+        assert!(v.get("isError").is_none(), "isError must be omitted on success");
+        assert_eq!(v["content"][0]["type"], "text");
         let text = v["content"][0]["text"].as_str().unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
-        assert_eq!(parsed[0]["name"], "COM4");
-        assert_eq!(b.calls.lock().unwrap().last().map(String::as_str), Some("serial_list"));
+        assert_eq!(text, "COM4  usb  USB-SERIAL CH340");
+        assert!(b.calls.lock().unwrap().last().map(String::as_str) == Some("serial_list"));
     }
 
     #[test]
@@ -517,5 +671,75 @@ mod tests {
         assert_eq!(arg_u64(&serde_json::json!({"id": 3.0}), "id"), Some(3));
         assert_eq!(arg_u64(&serde_json::json!({"id": "3"}), "id"), None);
         assert_eq!(arg_u64(&serde_json::json!({"id": -1}), "id"), None);
+    }
+
+    #[test]
+    fn strip_ansi_csi_osc_and_two_byte() {
+        // CSI color codes around text
+        let colored = b"\x1b[1;34mbin\x1b[m      \x1b[1;36mvar\x1b[m";
+        assert_eq!(strip_ansi(colored), b"bin      var".to_vec());
+        // cursor-position + clear-screen sequences (busybox top)
+        assert_eq!(strip_ansi(b"\x1b[H\x1b[JMem: 1K"), b"Mem: 1K".to_vec());
+        // OSC with BEL terminator (window title)
+        assert_eq!(strip_ansi(b"\x1b]0;title\x07prompt"), b"prompt".to_vec());
+        // OSC with ST terminator (ESC \)
+        assert_eq!(strip_ansi(b"\x1b]0;t\x1b\\ok"), b"ok".to_vec());
+        // two-byte ESC sequence (ESC M reverse index)
+        assert_eq!(strip_ansi(b"a\x1bMb"), b"ab".to_vec());
+        // plain text untouched
+        assert_eq!(strip_ansi(b"root@MeshLink:/# "), b"root@MeshLink:/# ".to_vec());
+        // trailing lone ESC dropped
+        assert_eq!(strip_ansi(b"ok\x1b"), b"ok".to_vec());
+    }
+
+    #[test]
+    fn normalize_newlines_rules() {
+        assert_eq!(normalize_newlines(b"a\r\nb\r\nc"), "a\nb\nc");
+        assert_eq!(normalize_newlines(b"solo\rcr"), "solocr"); // lone CR dropped
+        assert_eq!(normalize_newlines(b"plain"), "plain");
+        assert_eq!(normalize_newlines(b""), "");
+    }
+
+    #[test]
+    fn read_advance_cursor_semantics() {
+        let s = McpSession::new();
+        s.push_data(b"one ");
+        // Omitted after: reads from cursor (0) and advances to total.
+        let (snap, data) = read_advance(&s, None, Duration::from_millis(50));
+        assert_eq!(data, b"one ".to_vec());
+        assert_eq!(snap.cursor, 4);
+        // Next omitted-after read: only NEW data.
+        s.push_data(b"two");
+        let (snap2, data2) = read_advance(&s, None, Duration::from_millis(50));
+        assert_eq!(data2, b"two".to_vec());
+        assert_eq!(snap2.cursor, 7);
+        // Explicit after: replay, cursor untouched.
+        let (snap3, data3) = read_advance(&s, Some(0), Duration::from_millis(50));
+        assert_eq!(data3, b"one two".to_vec());
+        assert_eq!(snap3.cursor, 7);
+        // Explicit after past the end: empty, cursor still untouched.
+        let (_snap4, data4) = read_advance(&s, Some(99), Duration::from_millis(20));
+        assert_eq!(data4, Vec::<u8>::new());
+        // Timed-out omitted-after read with nothing new: empty, cursor stays.
+        let (_snap5, data5) = read_advance(&s, None, Duration::from_millis(30));
+        assert_eq!(data5, Vec::<u8>::new());
+        assert_eq!(_snap5.cursor, 7);
+    }
+
+    #[test]
+    fn read_advance_wakes_on_close_without_data() {
+        let s = McpSession::new();
+        let w = s.clone();
+        let notify = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            w.set_state("closed", "eof");
+        });
+        let r = s.clone();
+        let (snap, _data) =
+            std::thread::spawn(move || read_advance(&r, None, Duration::from_secs(5)))
+                .join()
+                .unwrap();
+        assert_eq!(snap.state, "closed");
+        notify.join().unwrap();
     }
 }

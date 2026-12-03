@@ -10,8 +10,11 @@ input, textarea { user-select: text; }
 .side-title { font-weight: 600; padding: 4px 6px 10px; letter-spacing: 1px; }
 /* Small print under the title: version + author badge. */
 .side-sub { font-weight: 400; font-size: 10px; letter-spacing: 0; color: var(--muted); margin-top: 2px; }
-.side-btn { background: transparent; color: var(--fg); border: 1px solid var(--border); border-radius: 4px; padding: 7px 6px; cursor: pointer; text-align: left; }
+.side-btn { background: transparent; color: var(--fg); border: 1px solid var(--border); border-radius: 4px; padding: 7px 6px; cursor: pointer; text-align: left; display: flex; align-items: center; }
 .side-btn:hover { border-color: var(--accent); color: var(--accent); }
+.side-btn .ai-badge { flex: none; margin-left: 4px; }
+/* Tab AI badge: sits before the label, same size class as other tab icons. */
+.tab .ai-badge { flex: none; }
 
 #main { flex: 1; display: flex; flex-direction: row; min-width: 0; }
 #term-col { flex: 1; display: flex; flex-direction: column; min-width: 0; }
@@ -44,7 +47,8 @@ input, textarea { user-select: text; }
 .panel.open { display: block; }
 .panel h3 { margin-bottom: 10px; }
 .panel .row { display: flex; gap: 6px; margin-bottom: 8px; }
-.panel input, .panel select { flex: 1; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 4px; padding: 6px; min-width: 0; }
+.panel input, .panel select, .panel textarea { flex: 1; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 4px; padding: 6px; min-width: 0; }
+.panel textarea { font-family: Consolas, monospace; line-height: 1.45; }
 .panel button { background: var(--accent); color: #fff; border: 0; border-radius: 4px; padding: 6px 12px; cursor: pointer; }
 .panel .muted { color: var(--muted); }
 .panel button.stop { background: #e06c75; }

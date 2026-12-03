@@ -11,6 +11,8 @@ import {
   onReconnect,
   sessionKind,
   applyAppearance,
+  pollAiBadges,
+  AI_BADGE_SVG,
 } from "./terminals.js";
 
 const main = document.getElementById("main");
@@ -1725,6 +1727,27 @@ export function initPanels() {
   document.getElementById("btn-tftp").addEventListener("click", showTftpPanel);
   document.getElementById("btn-cmds").addEventListener("click", showCmdsPanel);
   document.getElementById("btn-settings").addEventListener("click", showSettingsPanel);
+
+  // AI badge poll: tabs attached to an MCP session get the badge; the
+  // settings button carries it while the MCP server is running.
+  const btnSettings = document.getElementById("btn-settings");
+  function applySettingsBadge(on) {
+    const existing = btnSettings.querySelector(".ai-badge");
+    if (on && !existing) {
+      const uid = `aigbtn`;
+      btnSettings.insertAdjacentHTML("beforeend", AI_BADGE_SVG
+        .replaceAll('class="aiG1"', `id="${uid}g1"`)
+        .replaceAll('class="aiG2"', `id="${uid}g2"`)
+        .replaceAll('class="fillG1"', `fill="url(#${uid}g1)"`)
+        .replaceAll('class="fillG2"', `fill="url(#${uid}g2)"`));
+    } else if (!on && existing) {
+      existing.remove();
+    }
+  }
+  setInterval(() => {
+    pollAiBadges(invoke);
+    invoke("mcp_status").then(([state]) => applySettingsBadge(state === "on")).catch(() => {});
+  }, 500);
 }
 
 /* ---------- quick commands panel ---------- */
@@ -2092,7 +2115,9 @@ export async function showSettingsPanel() {
       <div class="row"><span class="sc-label">端口</span><input id="st-mcp-port" type="number" min="1024" max="65535" value="${s.mcp_port ?? 7632}" style="flex:1" /></div>
       <div class="row"><span class="sc-label">令牌</span><input id="st-mcp-token" type="password" value="${escHtml(s.mcp_token ?? "")}" placeholder="留空 = 无鉴权" style="flex:1" /></div>
       <p class="muted" id="st-mcp-status">已停用。</p>
-      <div class="row"><input readonly id="st-mcp-hint" value="claude mcp add --transport http devterm http://127.0.0.1:${s.mcp_port ?? 7632}/mcp" style="flex:1" /><button id="st-mcp-copy" title="复制接入命令">复制</button></div>
+      <p class="muted" style="margin-bottom:4px">把下面的提示词复制到你的 AI 规则文件(如 CLAUDE.md / .cursorrules),AI 即知道如何操作设备:</p>
+      <div class="row"><button id="st-mcp-copy" title="复制提示词到剪贴板">复制提示词</button></div>
+      <textarea id="st-mcp-hint" readonly rows="14" style="width:100%;font-size:11px;resize:vertical"></textarea>
     </div>
 
     <p class="muted" id="st-status">改动即自动保存。</p>
@@ -2218,22 +2243,46 @@ export async function showSettingsPanel() {
     p.querySelector(sel).addEventListener("input", scheduleSave);
     p.querySelector(sel).addEventListener("change", scheduleSave);
   }
-  // mcp card inputs; port changes also refresh the copyable hint line
-  const mcpHint = p.querySelector("#st-mcp-hint");
+  // mcp card inputs; port changes also refresh the AI-rules prompt
+  const mcpHintEl = p.querySelector("#st-mcp-hint");
   const mcpPort = p.querySelector("#st-mcp-port");
   const mcpStatus = p.querySelector("#st-mcp-status");
-  function refreshMcpHint() {
-    mcpHint.value = `claude mcp add --transport http devterm http://127.0.0.1:${parseInt(mcpPort.value, 10) || 7632}/mcp`;
-  }
   for (const sel of ["#st-mcp-enabled", "#st-mcp-port", "#st-mcp-token"]) {
     p.querySelector(sel).addEventListener("input", scheduleSave);
     p.querySelector(sel).addEventListener("change", scheduleSave);
   }
   mcpPort.addEventListener("input", refreshMcpHint);
-  // status line follows the backend's real state machine: the watcher binds
-  // within ~0.1s of the saved settings, so "starting" only shows briefly.
-  // Panel switch reuses this DOM node (innerHTML swap), so detect that via a
-  // generation marker - isConnected never turns false.
+  // AI-rules prompt: the full how-to for driving the device over MCP tools.
+  // Port stays in sync with the port input.
+  function mcpPrompt(port) {
+    return `# DevTerm 设备操作(本机 MCP)
+
+通过 mcp__devterm__* 工具操作用户电脑上 DevTerm 程序里的串口/Telnet 设备。7 个工具:
+- serial_list: 列串口。每行: 名称 类型 描述 vid/pid
+- serial_open(port, baud_rate?=115200): 开串口,返回 session_id=N
+- telnet_open(host, port?=23): 开 telnet,返回 session_id=N
+- session_list: 列全部会话(含用户在界面里开的),每行: id 类型 标签 状态
+- session_write(id, data_text): 发文本,默认自动补 \\r\\n(append_newline=false 不补)
+- session_read(id, timeout_ms?=1000, after?): 读输出,返回纯文本
+- session_close(id): 关闭并释放
+
+session_read 规则:
+- 返回即设备原文(ANSI 已剥离,换行已规整为 \\n);空文本 = 无新数据
+- 省略 after:从上次读取处自动续读(推荐,无需记账)
+- after=0: 回放全部历史;显式 after: 从该绝对位置读
+- 会话关闭/缓冲丢弃时末尾附一行 [devterm: ...]
+
+标准操作循环:
+1. write 发命令 → read(timeout_ms=2000) 读结果
+2. 读到提示符结尾(如 root@xxx:~# )即执行完成;未结束继续 read
+3. 用 session_list 可看到用户界面里已开的会话,直接用其 id 操作(读写同一条流)
+
+注意: MCP 端口 ${port},仅本机可用;DevTerm 未运行或服务未开启时工具不可用。`;
+  }
+  function refreshMcpHint() {
+    mcpHintEl.value = mcpPrompt(parseInt(mcpPort.value, 10) || 7632);
+  }
+  refreshMcpHint(); // initial fill: the textarea is empty until this runs
   let mcpPanelGen = panelGen;
   function pollMcpStatus() {
     if (mcpPanelGen !== panelGen) {
@@ -2258,9 +2307,9 @@ export async function showSettingsPanel() {
   });
   p.querySelector("#st-mcp-copy").addEventListener("click", async () => {
     try {
-      await navigator.clipboard.writeText(mcpHint.value);
-      status.textContent = "接入命令已复制";
-      setTimeout(() => { status.textContent = "改动即自动保存。"; }, 1500);
+      await navigator.clipboard.writeText(mcpHintEl.value);
+      status.textContent = "提示词已复制,粘贴到 AI 规则文件(如 CLAUDE.md)";
+      setTimeout(() => { status.textContent = "改动即自动保存。"; }, 2500);
     } catch (e) {
       status.textContent = String(e);
     }

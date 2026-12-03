@@ -133,7 +133,9 @@ pub struct Settings {
     #[serde(default)]
     pub ui_fg: String,
     /// MCP server on/off (127.0.0.1 Streamable HTTP for local AI clients).
-    #[serde(default)]
+    /// Default ON: the point of the feature; loopback-only so exposure is
+    /// just this machine.
+    #[serde(default = "default_mcp_enabled")]
     pub mcp_enabled: bool,
     /// MCP listen port.
     #[serde(default = "default_mcp_port")]
@@ -145,6 +147,10 @@ pub struct Settings {
 
 fn default_mcp_port() -> u16 {
     7632
+}
+
+fn default_mcp_enabled() -> bool {
+    true
 }
 
 fn default_ui_zoom() -> u32 {
@@ -202,7 +208,7 @@ impl Default for Settings {
             term_bg: String::new(),
             ui_font_size: 0,
             ui_fg: String::new(),
-            mcp_enabled: false,
+            mcp_enabled: default_mcp_enabled(),
             mcp_port: default_mcp_port(),
             mcp_token: String::new(),
         }
