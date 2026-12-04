@@ -19,11 +19,31 @@ use crate::mcp_core::{
 use crate::serial::{base64_decode, EventSink};
 use crate::session::{SessionManager, SessionState};
 
+/// A pending open request the frontend should execute (UI-delegated open):
+/// the GUI creates the tab via its normal openTelnet/openSerial path, so the
+/// session looks exactly like a user-made one.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpOpenReq {
+    pub req_id: u64,
+    pub kind: String, // "serial" | "telnet"
+    pub host: String, // telnet: hostname; serial: port name
+    pub port: u16,    // telnet: tcp port (0 for serial)
+    pub baud: u32,    // serial: baud rate (0 for telnet)
+}
+
+type OpenResultTx = std::sync::mpsc::SyncSender<Result<u32, String>>;
+
 /// Everything a tool call can touch: the app's session manager plus the
 /// mirror buffers that turn channel events into readable output.
 pub struct McpState {
     pub mgr: Arc<SessionManager>,
     sessions: Mutex<HashMap<u32, McpSession>>,
+    /// Open requests waiting for the frontend to claim and execute.
+    pending: Mutex<HashMap<u64, McpOpenReq>>,
+    /// Claimed-but-unreported requests (result channel parked here).
+    claimed: Mutex<HashMap<u64, OpenResultTx>>,
+    next_req: std::sync::atomic::AtomicU64,
 }
 
 impl McpState {
@@ -31,6 +51,65 @@ impl McpState {
         Self {
             mgr,
             sessions: Mutex::new(HashMap::new()),
+            pending: Mutex::new(HashMap::new()),
+            claimed: Mutex::new(HashMap::new()),
+            next_req: std::sync::atomic::AtomicU64::new(1),
+        }
+    }
+
+    /// Enqueue an open request and wait (bounded) for the frontend to run it
+    /// through the GUI path. Returns the new session id or the GUI's error.
+    pub fn request_open(
+        &self,
+        kind: &str,
+        host: &str,
+        port: u16,
+        baud: u32,
+    ) -> Result<u32, String> {
+        let req_id = self
+            .next_req
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.pending.lock().unwrap().insert(
+            req_id,
+            McpOpenReq {
+                req_id,
+                kind: kind.into(),
+                host: host.into(),
+                port,
+                baud,
+            },
+        );
+        self.claimed.lock().unwrap().insert(req_id, tx);
+        const OPEN_WAIT: Duration = Duration::from_secs(10);
+        match rx.recv_timeout(OPEN_WAIT) {
+            Ok(r) => r,
+            Err(_) => {
+                // Timed out: drop the parked channel so a late mcp_open_done
+                // is a no-op, and make sure neither map holds the entry.
+                self.claimed.lock().unwrap().remove(&req_id);
+                self.pending.lock().unwrap().remove(&req_id);
+                Err(format!(
+                    "打开请求超时(UI 未响应, {OPEN_WAIT:?});稍后可用 session_list 查看是否实际已建立"
+                ))
+            }
+        }
+    }
+
+    /// Frontend claim: take all pending requests (they move to `claimed`,
+    /// where the result channels are parked).
+    pub fn take_pending(&self) -> Vec<McpOpenReq> {
+        let mut pending = self.pending.lock().unwrap();
+        let reqs: Vec<McpOpenReq> = pending.values().cloned().collect();
+        pending.clear();
+        reqs
+    }
+
+    /// Frontend reports the outcome of a claimed open. Unknown req_id (e.g.
+    /// after a timeout) is silently dropped.
+    pub fn finish_open(&self, req_id: u64, result: Result<u32, String>) {
+        if let Some(tx) = self.claimed.lock().unwrap().remove(&req_id) {
+            let _ = tx.send(result);
         }
     }
 
@@ -359,21 +438,12 @@ impl<'a> ToolBackend for ToolDispatch<'a> {
         let port = args
             .get("port")
             .and_then(|v| v.as_str())
-            .ok_or("missing port")?;
-        let parsed = json!({
-            "port": port,
-            "baud_rate": arg_u64(args, "baud_rate").unwrap_or(115200),
-            "data_bits": arg_u64(args, "data_bits").unwrap_or(8),
-            "stop_bits": arg_u64(args, "stop_bits").unwrap_or(1),
-            "parity": args.get("parity").and_then(|v| v.as_str()).unwrap_or("none"),
-            "label": args.get("label").and_then(|v| v.as_str()).unwrap_or(""),
-        });
-        let a: crate::serial::SerialOpenArgs = serde_json::from_value(parsed)
-            .map_err(|e| format!("bad args: {e}"))?;
-        let sink = Arc::new(MirrorSink { sess: McpSession::new() });
-        let sess = sink.sess.clone();
-        let id = crate::serial::serial_open_impl(&self.state.mgr, a, sink)?;
-        self.state.mirror_insert(id, sess);
+            .ok_or("missing port")?
+            .to_string();
+        let baud = arg_u64(args, "baud_rate").unwrap_or(115200) as u32;
+        // UI-delegated: the frontend opens it through the normal GUI path, so
+        // the tab appears in the UI just like a user-made connection.
+        let id = self.state.request_open("serial", &port, 0, baud)?;
         Ok(format!("session_id={id}"))
     }
 
@@ -381,20 +451,12 @@ impl<'a> ToolBackend for ToolDispatch<'a> {
         let host = args
             .get("host")
             .and_then(|v| v.as_str())
-            .ok_or("missing host")?;
-        let parsed = json!({
-            "host": host,
-            "port": arg_u64(args, "port").unwrap_or(23),
-            "label": args.get("label").and_then(|v| v.as_str()).unwrap_or(""),
-        });
-        let a: crate::telnet::TelnetOpenArgs =
-            serde_json::from_value(parsed).map_err(|e| format!("bad args: {e}"))?;
-        let sink = Arc::new(MirrorSink { sess: McpSession::new() });
-        let sess = sink.sess.clone();
-        // Blocking connect (up to 5s): tool calls come from our HTTP worker
-        // threads, dedicated per connection, so a bounded block here is fine.
-        let id = crate::telnet::telnet_open_impl(&self.state.mgr, a, sink)?;
-        self.state.mirror_insert(id, sess);
+            .ok_or("missing host")?
+            .to_string();
+        let port = arg_u64(args, "port").unwrap_or(23) as u16;
+        // UI-delegated: the frontend opens it through the normal GUI path, so
+        // the tab appears in the UI just like a user-made connection.
+        let id = self.state.request_open("telnet", &host, port, 0)?;
         Ok(format!("session_id={id}"))
     }
 

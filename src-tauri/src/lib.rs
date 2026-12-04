@@ -63,6 +63,29 @@ fn mcp_session_ids(state: tauri::State<'_, Arc<mcp::McpState>>) -> Vec<u32> {
     ids
 }
 
+/// Frontend claim: take all pending AI open requests (the frontend executes
+/// them through its normal open path and reports back with mcp_open_done).
+#[tauri::command]
+fn mcp_pending_opens(state: tauri::State<'_, Arc<mcp::McpState>>) -> Vec<mcp::McpOpenReq> {
+    state.take_pending()
+}
+
+/// Frontend reports the outcome of a claimed AI open request.
+#[tauri::command]
+fn mcp_open_done(
+    state: tauri::State<'_, Arc<mcp::McpState>>,
+    req_id: u64,
+    sid: Option<u32>,
+    error: Option<String>,
+) {
+    let result = match (sid, error) {
+        (Some(sid), _) => Ok(sid),
+        (None, Some(e)) => Err(e),
+        (None, None) => Err("unknown error".into()),
+    };
+    state.finish_open(req_id, result);
+}
+
 #[cfg(mobile)]
 tauri::mobile_entry_point!(easydevterm_app_run);
 
@@ -148,6 +171,8 @@ pub fn run() {
             set_zoom,
             mcp_status,
             mcp_session_ids,
+            mcp_pending_opens,
+            mcp_open_done,
             session::session_list,
             session::session_close,
             serial::serial_list,

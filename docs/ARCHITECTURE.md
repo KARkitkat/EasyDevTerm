@@ -32,7 +32,7 @@
 └────────────────────────────────────────────────────┘
 ```
 
-`lib.rs` 的 `generate_handler!` 注册 40 个 IPC 命令;全局 State 5 个:`Arc<SessionManager>`、`Arc<McpState>`、`SettingsStore`、`TftpServer`、`Arc<RshManager>`。
+`lib.rs` 的 `generate_handler!` 注册 42 个 IPC 命令;全局 State 5 个:`Arc<SessionManager>`、`Arc<McpState>`、`SettingsStore`、`TftpServer`、`Arc<RshManager>`。
 
 ## 2. 目录与文件清单
 
@@ -42,22 +42,22 @@
 | `src/app.js` | 22 | 入口:IPC 自检 → `initPanels()` |
 | `src/ipc.js` | 17 | `invoke()` 包装;轻量 `channel()`(见 §5.1) |
 | `src/terminals.js` | 324 | xterm 实例 + 标签页管理 + AI 徽标;会话桥接钩子 `window.__devterm*` |
-| `src/panels.js` | 2344 | 五个面板全部 UI 逻辑(连接/发现/TFTP/快捷命令/设置,含 MCP 卡片与徽标轮询) |
+| `src/panels.js` | 2478 | 五个面板全部 UI 逻辑(连接/发现/TFTP/快捷命令/设置,含 MCP 卡片与徽标/待办打开轮询) |
 | `src/autologin.js` | 93 | 自动登录状态机(提示符触发,纯逻辑无 DOM/IPC) |
 | `src/style.css` | 164 | 布局(侧边栏/标签/面板 flex)与列表滚动、拖柄样式 |
 | `src/assets/vendor/` | — | xterm.js / addon-fit UMD dist(npm tgz 解包,无构建) |
 | `src-tauri/src/session.rs` | 195 | 传输无关会话抽象与生命周期管理(`spawn_session_task_sink` 泛型事件槽) |
 | `src-tauri/src/serial.rs` | 350 | 串口传输 + 单 IO 循环 + 注册表 + `EventSink`/`ChannelSink` |
 | `src-tauri/src/telnet.rs` | 265 | Telnet 传输 + IAC 过滤 + 注册表 |
-| `src-tauri/src/mcp.rs` | 513 | MCP 服务器:手写 HTTP + 7 工具实现 + MirrorSink/TeeSink + 启停 watcher |
-| `src-tauri/src/mcp_core.rs` | 745 | MCP 纯逻辑:环形缓冲(绝对偏移+游标)/ANSI 剥离/JSON-RPC 分发/工具 schema;hosttest 直含测试 |
+| `src-tauri/src/mcp.rs` | 575 | MCP 服务器:手写 HTTP + 7 工具实现 + MirrorSink/TeeSink + 启停 watcher + UI 代执行打开队列 |
+| `src-tauri/src/mcp_core.rs` | 740 | MCP 纯逻辑:环形缓冲(绝对偏移+游标)/ANSI 剥离/JSON-RPC 分发/工具 schema;hosttest 直含测试 |
 | `src-tauri/src/rsh.rs` | 362 | 隐藏 Telnet shell(登录/标记法 exec/ls 解析) |
 | `src-tauri/src/tftp.rs` | 921 | RFC1350 编解码、服务端、客户端、目录辅助 |
 | `src-tauri/src/discover.rs` | 359 | 网卡枚举、网段扫描、源 IP 探测、Win32 文件对话框 |
 | `src-tauri/src/webview_check.rs` | 115 | 启动前 WebView2 运行时检测(缺失时 TaskDialog 引导下载/退出) |
 | `src-tauri/src/settings.rs` | 268 | config.json 读写(SettingsStore,含 mcp_* 字段) |
 | `src-tauri/src/cmds.rs` | 60 | cmds.json 读写 |
-| `src-tauri/src/lib.rs` | 172 | 模块注册、State 管理、40 个命令、MCP 启停 watcher |
+| `src-tauri/src/lib.rs` | 215 | 模块注册、State 管理、42 个命令、MCP 启停 watcher |
 | `tools/hosttest/` | ~700 | 纯逻辑单测 42 项(宿主运行):IAC/base64/ls 解析/TFTP 包/标记提取/MCP 缓冲与分发(**`#[path]` 直含 `mcp_core.rs` 测真代码**) |
 | `tools/ptytest/` | ~120 | pty 回环集成测试(验证串口轮询模式正确性) |
 
@@ -108,6 +108,8 @@
 **生命周期**:`lib.rs spawn_mcp_thread`(独立线程!曾丢失 `thread::spawn` 致启动即死循环卡死主线程)每 100ms 检查 `(enabled, port, token)`,变化即 drop 旧 listener 重绑(修复了关了再开 bind 失败静默);非阻塞 accept 每轮一次。`mcp_status` 返回 `on/starting/off/failed` 四态供设置面板显示
 
 **工具集**(7 个):`serial_list` / `serial_open` / `telnet_open` / `session_list` / `session_write` / `session_read` / `session_close`,一行式纯文本响应(如 `session_id=4`、每会话一行三列表)。设置面板 MCP 卡片提供「复制提示词」:生成 AI 规则文本(工具用法 + 读语义 + 提示符判断),粘贴进 CLAUDE.md 等规则文件即可让 AI 学会使用
+
+**UI 代执行打开**(AI 开连接 = 界面出标签):`serial_open`/`telnet_open` 工具不再后端直开,而是组装 `McpOpenReq` 入 `McpState.pending` 并阻塞在 `recv_timeout(10s)`(兜底,典型 <1s);前端 500ms 轮询 `mcp_pending_opens`(**认领语义**:取出即从 pending 移除)→ 调用现有 `openTelnet`/`openSerial({viaMcp:true})` → `mcp_open_done` 回传 sid/错误。这样标签、xterm、TeeSink、autoLogin 与人工新建完全一致;viaMcp 与人工仅三处差异:**不弹全屏连接遮罩**、**不入 device_history**、**标签自带 AI 徽标**。`claimed` 表在超时后清 channel,迟到的 mcp_open_done 静默丢弃
 
 **安全边界**:仅监听 127.0.0.1;可选 Bearer token;**默认开启**(`default_mcp_enabled`,仅回环无外网暴露)
 

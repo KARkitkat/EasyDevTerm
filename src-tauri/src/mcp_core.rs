@@ -363,24 +363,19 @@ pub fn tools_schema() -> Vec<serde_json::Value> {
         ),
         schema(
             "serial_open",
-            "打开串口会话,返回 session_id",
+            "打开串口会话(界面同步出现新标签页),返回 session_id",
             serde_json::json!({
                 "port": { "type": "string", "description": "串口名,如 COM4 或 /dev/ttyUSB0" },
                 "baud_rate": { "type": "integer", "description": "波特率,默认 115200" },
-                "data_bits": { "type": "integer", "description": "数据位 7/8,默认 8" },
-                "stop_bits": { "type": "integer", "description": "停止位 1/2,默认 1" },
-                "parity": { "type": "string", "description": "校验 none/even/odd,默认 none" },
-                "label": { "type": "string", "description": "会话标签" },
             }),
             &["port"],
         ),
         schema(
             "telnet_open",
-            "打开 telnet 会话,返回 session_id",
+            "打开 telnet 会话(界面同步出现新标签页),返回 session_id",
             serde_json::json!({
                 "host": { "type": "string", "description": "主机名或 IP" },
                 "port": { "type": "integer", "description": "端口,默认 23" },
-                "label": { "type": "string", "description": "会话标签" },
             }),
             &["host"],
         ),

@@ -247,6 +247,9 @@ export function createSessionTab(id, label, kind = "serial", meta = {}) {
   s = { term, fit, wrap, tab, label, kind, ip: meta.ip ?? null, port: meta.port ?? null, reconnectable: meta.reconnectable ?? null };
   sessions.set(id, s);
   activateSession(id);
+  // AI-made connections carry the AI badge from birth so the user can tell
+  // them apart from tabs they opened themselves.
+  if (meta.viaMcp) setAiBadge(id, true);
   // Let the observer (and any layout) settle, then fit twice: once now and
   // once after fonts/layout settle - fixes the "half visible" first render.
   termArea.dispatchEvent(new CustomEvent("session-created", { detail: { wrap } }));

@@ -93,8 +93,8 @@ function uiLockOff() {
 
 /// Open a serial session and create its tab. Used by both the connect form
 /// and the device-history quick reconnect.
-async function openSerial(port, baud, label) {
-  uiLockOn(`正在连接 ${label}…`);
+async function openSerial(port, baud, label, opts = {}) {
+  if (!opts.viaMcp) uiLockOn(`正在连接 ${label}…`);
   try {
     const creds = autoLogin.credentialsFor(port);
     const sid = await invoke("serial_open", {
@@ -103,19 +103,21 @@ async function openSerial(port, baud, label) {
     });
     createSessionTab(sid, label, "serial", {
       port,
+      viaMcp: !!opts.viaMcp,
       reconnectable: { kind: "serial", port, baud_rate: baud, label },
     });
     autoLogin.begin(sid, sendToSessionAny, creds?.user, creds?.pass);
-    recordDevice({ kind: "serial", port, baud_rate: baud, label });
+    // Device history records human-made connections only.
+    if (!opts.viaMcp) recordDevice({ kind: "serial", port, baud_rate: baud, label });
     return sid;
   } finally {
-    uiLockOff();
+    if (!opts.viaMcp) uiLockOff();
   }
 }
 
 /// Open a telnet session and create its tab (form + history + discover share).
-async function openTelnet(host, port) {
-  uiLockOn(`正在连接 ${host}:${port}…`);
+async function openTelnet(host, port, opts = {}) {
+  if (!opts.viaMcp) uiLockOn(`正在连接 ${host}:${port}…`);
   try {
     const label = port === 23 ? `telnet ${host}` : `telnet ${host}:${port}`;
     const creds = autoLogin.credentialsFor(`${host}:${port}`);
@@ -126,13 +128,15 @@ async function openTelnet(host, port) {
     createSessionTab(sid, label, "telnet", {
       ip: host,
       port,
+      viaMcp: !!opts.viaMcp,
       reconnectable: { kind: "telnet", host, port, label },
     });
     autoLogin.begin(sid, sendToSessionAny, creds?.user, creds?.pass);
-    recordDevice({ kind: "telnet", host, port, label });
+    // Device history records human-made connections only.
+    if (!opts.viaMcp) recordDevice({ kind: "telnet", host, port, label });
     return sid;
   } finally {
-    uiLockOff();
+    if (!opts.viaMcp) uiLockOff();
   }
 }
 
@@ -1851,9 +1855,23 @@ export function initPanels() {
       existing.remove();
     }
   }
-  setInterval(() => {
+  setInterval(async () => {
     pollAiBadges(invoke);
     invoke("mcp_status").then(([state]) => applySettingsBadge(state === "on")).catch(() => {});
+    // Execute AI open requests through the normal GUI path: the session gets
+    // a real tab (TeeSink/xterm/autoLogin), indistinguishable from a
+    // user-made one except for the AI badge.
+    const reqs = await invoke("mcp_pending_opens").catch(() => []);
+    for (const r of reqs) {
+      try {
+        const sid = r.kind === "telnet"
+          ? await openTelnet(r.host, r.port, { viaMcp: true })
+          : await openSerial(r.host, r.baud || 115200, `${r.host} @ ${r.baud || 115200}`, { viaMcp: true });
+        await invoke("mcp_open_done", { reqId: r.reqId, sid });
+      } catch (e) {
+        await invoke("mcp_open_done", { reqId: r.reqId, error: String(e) });
+      }
+    }
   }, 500);
 }
 
@@ -2221,7 +2239,7 @@ export async function showSettingsPanel() {
       <p class="muted">AI Agent 可调用此 MCP 用来操作 telnet/串口,以达到让 AI 调试硬件的能力。</p>
       <p class="muted">提示:你可以看见 AI 对设备的操作,但不要随意打断或者输入其他内容,这会导致命令运行出错或出现意外情况。</p>
       <p class="muted" style="display:flex;align-items:center;gap:4px"><span class="ai-badge" style="display:flex">${AI_BADGE_SVG.replaceAll('class="ai-badge"', "").replaceAll('class="aiG1"', 'id="aigS3"').replaceAll('class="aiG2"', 'id="aigS4"').replaceAll('class="fillG1"', 'fill="url(#aigS3)"').replaceAll('class="fillG2"', 'fill="url(#aigS4)"')}</span>此标志为 MCP 标志。标签显示此标志代表 MCP 正在操作此页。</p>
-      <p class="muted" style="margin-top:8px">在 127.0.0.1 开一个 MCP 接口,本机的 AI 助手(Claude 等)可列出串口、开串口/Telnet 连接、收发数据、断开。仅监听本机回环地址。</p>
+      <p class="muted" style="margin-top:8px">启用 MCP 功能，软件会在 127.0.0.1 开一个 MCP 接口。本机的 AI 助手(Claude 等)可列出串口、开串口/Telnet 连接、收发数据、断开。仅监听本机回环地址。</p>
       <div class="row"><span class="sc-label">端口</span><input id="st-mcp-port" type="number" min="1024" max="65535" value="${s.mcp_port ?? 7632}" style="flex:1" /></div>
       <div class="row"><span class="sc-label">令牌</span><input id="st-mcp-token" value="${escHtml(s.mcp_token ?? "")}" placeholder="留空 = 无鉴权" style="flex:1" /></div>
       <p class="muted" id="st-mcp-status">已停用。</p>
@@ -2376,6 +2394,11 @@ export async function showSettingsPanel() {
 - session_write(id, data_text): 发文本,默认自动补 \\r\\n(append_newline=false 不补)
 - session_read(id, timeout_ms?=1000, after?): 读输出,返回纯文本
 - session_close(id): 关闭并释放
+
+连接与标签:
+- AI 新建的连接会在用户界面自动出现新标签页(带 AI 徽标),用户可见可交互,
+  与人工新建完全一致;操作用户已开的会话前先向用户说明
+- serial_open/telnet_open 最长阻塞约 10 秒等待界面建连,失败返回原因
 
 session_read 规则:
 - 返回即设备原文(ANSI 已剥离,换行已规整为 \\n);空文本 = 无新数据
