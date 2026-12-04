@@ -72,7 +72,7 @@ fn connect_and_login(host: &str, port: u16, user: &str, pass: &str) -> Result<Rs
     let mut seen_prompt = false;
 
     while Instant::now() < deadline {
-        let chunk = s.read_available();
+        let chunk = s.read_available(Duration::from_millis(300));
         if !chunk.is_empty() {
             let text = String::from_utf8_lossy(&chunk).to_string();
             let lower = text.to_lowercase();
@@ -105,7 +105,7 @@ fn connect_and_login(host: &str, port: u16, user: &str, pass: &str) -> Result<Rs
                 if Instant::now() > verify_deadline {
                     break;
                 }
-                let chunk = s.read_available();
+                let chunk = s.read_available(Duration::from_millis(300));
                 if !chunk.is_empty() {
                     if String::from_utf8_lossy(&chunk).contains("__RDY__") {
                         got = true;
@@ -125,11 +125,19 @@ fn connect_and_login(host: &str, port: u16, user: &str, pass: &str) -> Result<Rs
 }
 
 impl RshSession {
-    /// Read whatever is available now (with IAC filtering).
-    fn read_available(&mut self) -> Vec<u8> {
+    /// Read whatever is available now (with IAC filtering). `first_timeout`
+    /// bounds the WAIT for the first byte of a burst; once data flows, later
+    /// reads use a short gap timeout - the burst is over when the link goes
+    /// quiet for that long. This avoids the old flat 300ms blocking read on
+    /// every quiet-link poll (which added ~300ms per exec before any output).
+    fn read_available(&mut self, first_timeout: Duration) -> Vec<u8> {
         let mut tmp = [0u8; 4096];
         let mut out = Vec::new();
+        let mut gap = first_timeout;
         loop {
+            self.stream
+                .set_read_timeout(Some(gap))
+                .ok();
             match self.stream.read(&mut tmp) {
                 Ok(0) => break,
                 Ok(n) => {
@@ -140,6 +148,8 @@ impl RshSession {
                         let _ = self.stream.write_all(&replies);
                     }
                     out.extend_from_slice(&clean);
+                    // data flowing: subsequent reads only wait for a small gap
+                    gap = Duration::from_millis(60);
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => break,
@@ -156,8 +166,9 @@ impl RshSession {
     /// mid-line ("echo __DTS__; ... __DTE__:$?"), which would otherwise be
     /// picked up as the markers.
     fn exec_raw(&mut self, cmd: &str) -> String {
-        // clear pending input
-        let _ = self.read_available();
+        // clear pending input: nothing expected here, so don't wait for a
+        // first byte at all (0 timeout = pure poll; WouldBlock exits at once)
+        let _ = self.read_available(Duration::from_millis(0));
         let _ = self.stream.write_all(cmd.as_bytes());
         let _ = self.stream.write_all(b"\r\n");
 
@@ -167,9 +178,11 @@ impl RshSession {
             if Instant::now() > deadline {
                 break;
             }
-            let chunk = self.read_available();
+            // wait up to 300ms for the first byte of output, then keep
+            // draining the burst with the 60ms quiet-gap rule
+            let chunk = self.read_available(Duration::from_millis(300));
             if chunk.is_empty() {
-                std::thread::sleep(Duration::from_millis(50));
+                std::thread::sleep(Duration::from_millis(20));
                 continue;
             }
             collected.push_str(&String::from_utf8_lossy(&chunk));
@@ -219,31 +232,24 @@ fn session_key(args: &RshConnectArgs) -> String {
     format!("{}:{}@{}:{}", args.user, args.password, args.host, args.port)
 }
 
-/// Get-or-create the cached session for a user@host:port.
+/// Get-or-create the cached session for a user@host:port. The whole
+/// get-or-create is serialized under one map lock: the frontend may fire
+/// execs concurrently (TFTP open probes permissions while the push runs),
+/// and two threads grabbing the same session would interleave reads/writes
+/// on one TcpStream and corrupt both exchanges.
 fn with_session<T>(
     mgr: &RshManager,
     args: &RshConnectArgs,
     f: impl Fn(&mut RshSession) -> Result<T, String>,
 ) -> Result<T, String> {
-    {
-        let mut map = mgr.sessions.lock().unwrap();
-        if let Some(s) = map.get_mut(&session_key(args)) {
-            match f(s) {
-                Ok(v) => return Ok(v),
-                Err(_) => {
-                    // stale session: drop and reconnect below
-                    map.remove(&session_key(args));
-                }
-            }
-        }
+    let mut map = mgr.sessions.lock().unwrap();
+    if let Some(s) = map.get_mut(&session_key(args)) {
+        return f(s);
     }
     let mut s = connect_and_login(&args.host, args.port, &args.user, &args.password)?;
     let r = f(&mut s);
     if r.is_ok() {
-        mgr.sessions
-            .lock()
-            .unwrap()
-            .insert(session_key(args), s);
+        map.insert(session_key(args), s);
     }
     r
 }

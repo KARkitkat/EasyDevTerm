@@ -58,10 +58,9 @@ input, textarea { user-select: text; }
 .panel .list-item:hover { border-color: var(--accent); }
 
 /* Scrollable list blocks: FIXED height (drag-adjustable via grip below) so
-   the pane doesn't shrink with content; inner scrollbar when overflowing
-   (hidden visually, still scrolls). */
-.scroll-list { height: 220px; overflow-y: auto; border: 1px solid var(--border); border-radius: 4px; padding: 4px; box-sizing: border-box; scrollbar-width: none; }
-.scroll-list::-webkit-scrollbar { display: none; }
+   the pane doesn't shrink with content; the app-wide thin dark scrollbar
+   shows on overflow (see *::-webkit-scrollbar rules at the bottom). */
+.scroll-list { height: 220px; overflow-y: auto; border: 1px solid var(--border); border-radius: 4px; padding: 4px; box-sizing: border-box; }
 .scroll-list .list-item { margin-bottom: 4px; }
 #rb-list.scroll-list { height: 260px; }
 
@@ -159,6 +158,9 @@ input, textarea { user-select: text; }
 .ed-findbar button, .editor-box .row button, .ed-findbar #ed-save, .ed-findbar #ed-goto-go { background: var(--accent); color: #fff; border: 0; border-radius: 4px; padding: 5px 10px; cursor: pointer; }
 .ed-findbar button:hover, .editor-box .row button:hover { filter: brightness(1.15); }
 #ed-find-status { flex: none; min-width: 60px; font-size: 12px; }
+/* Editor word-wrap toggle: plain checkbox + label, muted like the status. */
+.ed-wrap-toggle { display: flex; align-items: center; gap: 4px; flex: none; color: var(--fg); font-size: 12px; cursor: pointer; user-select: none; }
+.ed-wrap-toggle input { accent-color: var(--accent); width: 13px; height: 13px; cursor: pointer; }
 /* goto input matches the findbar inputs; cancel is the outlined variant */
 .ed-goto { flex: none !important; width: 90px; }
 .ed-cancel { background: transparent !important; color: var(--accent) !important; border: 1px solid var(--accent) !important; }

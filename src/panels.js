@@ -901,12 +901,10 @@ export async function showTftpPanel() {
     const portArg = srvPort === 69 ? "" : ` ${srvPort}`;
     rbStatus.textContent = `读取 ${name}…`;
     try {
-      // remember current permissions so the write-back keeps them
-      const lsOut = await invoke("rsh_exec", { args: rshArgs(), cmd: `ls -l '${remote}' 2>&1` });
-      const permMatch = /(?:^|\s)([-dl][rwxstST-]{9})/.exec(lsOut || "");
-      const permStr = permMatch ? permMatch[1] : "";
-
       setTransferRow("open", name, "0%", `← ${remote}`);
+      // permissions probe and the tftp push are independent: run concurrently
+      // (the push dominates; the probe just must finish before the dialog)
+      const lsPromise = invoke("rsh_exec", { args: rshArgs(), cmd: `ls -l '${remote}' 2>&1` }).catch(() => "");
       const pushOut = (await invoke("rsh_exec", {
         args: rshArgs(),
         cmd: `tftp -p -l '${remote}' -r '${name}' ${pcIp}${portArg}`,
@@ -916,6 +914,8 @@ export async function showTftpPanel() {
         rbStatus.textContent = `读取失败: ${pushOut}`;
         return;
       }
+      const permMatch = /(?:^|\s)([-dl][rwxstST-]{9})/.exec(await lsPromise || "");
+      const permStr = permMatch ? permMatch[1] : "";
 
       // load the local copy into the built-in editor
       const localPath = `${relayDir}\\${name}`;
@@ -956,6 +956,9 @@ export async function showTftpPanel() {
             <button id="ed-goto-go" title="跳到指定行(光标定位)">跳转</button>
           </div>
           <div class="ed-findbar">
+            <label class="ed-wrap-toggle" title="长行折行显示(仅显示;保存内容不变)">
+              <input id="ed-wrap" type="checkbox" /> 自动换行
+            </label>
             <span id="ed-save-note" class="muted" style="flex:1"></span>
             <button id="ed-save">保存</button>
             <button id="ed-cancel" class="ed-cancel">取消</button>
@@ -966,12 +969,41 @@ export async function showTftpPanel() {
       const ta = ov.querySelector("#ed-text");
       const gutter = ov.querySelector("#ed-gutter");
       ta.value = text;
-      // line-number gutter: rebuild on input, scroll-lock with the textarea
+      // line-number gutter: rebuild on input, scroll-lock with the textarea.
+      // With word wrap ON a logical line may occupy several screen lines, so
+      // each gutter number is padded by the wrapped height of its line: we
+      // measure how many visual rows the textarea produces for every line
+      // (one hidden mirror div per line) and emit that many blank lines
+      // before each number. Alignment stays exact even mid-wrapped-line.
+      let wrapOn = false;
+      const mirror = document.createElement("div");
+      const mirrorStyle = {
+        position: "absolute", visibility: "hidden", whiteSpace: "pre-wrap",
+        overflowWrap: "break-word", boxSizing: "border-box",
+        fontFamily: getComputedStyle(ta).fontFamily,
+        fontSize: getComputedStyle(ta).fontSize,
+        lineHeight: getComputedStyle(ta).lineHeight,
+        tabSize: "8",
+      };
+      Object.assign(mirror.style, mirrorStyle);
+      document.body.appendChild(mirror);
+      const lineHeight = parseFloat(getComputedStyle(ta).lineHeight) || 18;
+      const taInnerWidth = () => ta.clientWidth - parseFloat(getComputedStyle(ta).paddingLeft) - parseFloat(getComputedStyle(ta).paddingRight) - 1;
+      const screenRows = (line) => {
+        if (!wrapOn) return 1;
+        mirror.style.width = taInnerWidth() + "px";
+        mirror.textContent = line || " ";
+        return Math.max(1, Math.round(mirror.offsetHeight / lineHeight));
+      };
       const renderGutter = () => {
-        const n = ta.value.split("\n").length;
+        const lines = ta.value.split("\n");
         let s = "";
-        for (let i = 1; i <= n; i++) s += i + "\n";
-        gutter.textContent = s;
+        for (let i = 0; i < lines.length; i++) {
+          if (i > 0) for (let r = 1; r < screenRows(lines[i - 1]); r++) s += "\n";
+          s += i + 1 + "\n";
+        }
+        // the last line has no trailing newline in the textarea; drop ours
+        gutter.textContent = s.replace(/\n$/, "");
       };
       renderGutter();
       ta.addEventListener("input", () => {
@@ -981,6 +1013,21 @@ export async function showTftpPanel() {
       ta.addEventListener("scroll", () => {
         gutter.scrollTop = ta.scrollTop;
       });
+      // word wrap toggle: soft wrap only changes display, never the content
+      // (textarea value keeps the real \n structure either way)
+      const wrapChk = ov.querySelector("#ed-wrap");
+      const applyWrap = () => {
+        wrapOn = wrapChk.checked;
+        ta.wrap = wrapOn ? "soft" : "off";
+        ta.style.whiteSpace = wrapOn ? "pre-wrap" : "pre";
+        ta.style.overflowX = wrapOn ? "hidden" : "auto";
+        renderGutter();
+      };
+      applyWrap();
+      wrapChk.addEventListener("change", applyWrap);
+      // wrapping depends on the textarea width: re-measure when it resizes
+      // (the dialog textarea is resize:vertical)
+      new ResizeObserver(() => renderGutter()).observe(ta);
 
       /* --- find & replace / goto --- */
       const findState = { from: 0 };
@@ -1062,12 +1109,14 @@ export async function showTftpPanel() {
         if (e.key === "Escape") e.target.blur();
       });
       ov.querySelector("#ed-cancel").addEventListener("click", () => {
+        mirror.remove();
         ov.remove();
         setTransferRow("open", name, "成功", "未修改", "ok");
         rbStatus.textContent = "已取消(设备文件未动)";
       });
       ov.querySelector("#ed-save").addEventListener("click", async () => {
         const edited = ov.querySelector("#ed-text").value;
+        mirror.remove();
         ov.remove();
         rbStatus.textContent = "写入本地副本…";
         try {
@@ -1112,8 +1161,40 @@ export async function showTftpPanel() {
 
   /* --- rename / delete / perms: single rsh_exec each --- */
   async function renameFile(name) {
-    const newName = prompt("新文件名:", name);
-    if (!newName || newName === name) return;
+    // app-style dialog (perm-dialog family) instead of the bare browser prompt
+    const ov = document.createElement("div");
+    ov.className = "perm-dialog";
+    ov.innerHTML = `
+      <div class="perm-box" style="width:min(380px,90vw)">
+        <p class="sc-title">重命名</p>
+        <div class="row"><span class="sc-label" style="width:70px">新文件名</span><input id="rn-name" value="${escAttr(name)}" /></div>
+        <div class="row" style="margin-top:8px">
+          <button id="rn-ok" style="flex:1">确定</button>
+          <button id="rn-cancel" class="ed-cancel" style="flex:1">取消</button>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(ov);
+    const input = ov.querySelector("#rn-name");
+    input.focus();
+    const dot = name.lastIndexOf(".");
+    if (dot > 0) input.setSelectionRange(0, dot); // preselect stem, keep ext
+    else input.select();
+    const close = () => ov.remove();
+    ov.querySelector("#rn-cancel").addEventListener("click", close);
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") ov.querySelector("#rn-ok").click();
+      if (e.key === "Escape") close();
+    });
+    ov.querySelector("#rn-ok").addEventListener("click", () => {
+      const newName = input.value.trim();
+      close();
+      if (!newName || newName === name) return;
+      doRename(name, newName);
+    });
+  }
+
+  async function doRename(name, newName) {
     if (/['"\\/$]/.test(newName)) { rbStatus.textContent = "文件名含非法字符"; return; }
     const oldPath = cwd === "/" ? `/${name}` : `${cwd}/${name}`;
     const newPath = cwd === "/" ? `/${newName}` : `${cwd}/${newName}`;
@@ -1132,7 +1213,31 @@ export async function showTftpPanel() {
   }
 
   async function deleteFile(name) {
-    if (!confirm(`确定删除设备上的 ${name} ?此操作不可恢复。`)) return;
+    // app-style confirm dialog (perm-dialog family) instead of the bare
+    // browser confirm(); delete button uses the red "stop" look
+    const ov = document.createElement("div");
+    ov.className = "perm-dialog";
+    ov.innerHTML = `
+      <div class="perm-box" style="width:min(380px,90vw)">
+        <p class="sc-title">删除文件</p>
+        <p class="muted" style="margin:4px 0 10px">确定删除设备上的 <b style="color:var(--fg)">${escAttr(name)}</b> ?此操作不可恢复。</p>
+        <div class="row">
+          <button id="del-ok" class="stop" style="flex:1">删除</button>
+          <button id="del-cancel" class="ed-cancel" style="flex:1">取消</button>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(ov);
+    const close = () => ov.remove();
+    ov.querySelector("#del-cancel").addEventListener("click", close);
+    ov.addEventListener("keydown", (e) => { if (e.key === "Escape") close(); });
+    ov.querySelector("#del-ok").addEventListener("click", () => {
+      close();
+      doDelete(name);
+    });
+  }
+
+  async function doDelete(name) {
     const path = cwd === "/" ? `/${name}` : `${cwd}/${name}`;
     rbStatus.textContent = "删除中…";
     try {
@@ -2107,13 +2212,16 @@ export async function showSettingsPanel() {
 
     <div class="settings-card">
       <div class="sc-head">
-        <span class="sc-title">MCP 服务</span>
+        <span class="sc-title" style="display:flex;align-items:center;gap:4px">MCP 服务 <span class="ai-badge">${AI_BADGE_SVG.replaceAll('class="ai-badge"', "").replaceAll('class="aiG1"', 'id="aigS1"').replaceAll('class="aiG2"', 'id="aigS2"').replaceAll('class="fillG1"', 'fill="url(#aigS1)"').replaceAll('class="fillG2"', 'fill="url(#aigS2)"')}</span></span>
         <label class="toggle-switch" title="启用/停用 MCP 服务">
           <input type="checkbox" id="st-mcp-enabled" ${s.mcp_enabled ? "checked" : ""} />
           <span class="tg-slider"></span>
         </label>
       </div>
-      <p class="muted">在 127.0.0.1 开一个 MCP 接口,本机的 AI 助手(Claude 等)可列出串口、开串口/Telnet 连接、收发数据、断开。仅监听本机回环地址。</p>
+      <p class="muted">AI Agent 可调用此 MCP 用来操作 telnet/串口,以达到让 AI 调试硬件的能力。</p>
+      <p class="muted">提示:你可以看见 AI 对设备的操作,但不要随意打断或者输入其他内容,这会导致命令运行出错或出现意外情况。</p>
+      <p class="muted" style="display:flex;align-items:center;gap:4px"><span class="ai-badge" style="display:flex">${AI_BADGE_SVG.replaceAll('class="ai-badge"', "").replaceAll('class="aiG1"', 'id="aigS3"').replaceAll('class="aiG2"', 'id="aigS4"').replaceAll('class="fillG1"', 'fill="url(#aigS3)"').replaceAll('class="fillG2"', 'fill="url(#aigS4)"')}</span>此标志为 MCP 标志。标签显示此标志代表 MCP 正在操作此页。</p>
+      <p class="muted" style="margin-top:8px">在 127.0.0.1 开一个 MCP 接口,本机的 AI 助手(Claude 等)可列出串口、开串口/Telnet 连接、收发数据、断开。仅监听本机回环地址。</p>
       <div class="row"><span class="sc-label">端口</span><input id="st-mcp-port" type="number" min="1024" max="65535" value="${s.mcp_port ?? 7632}" style="flex:1" /></div>
       <div class="row"><span class="sc-label">令牌</span><input id="st-mcp-token" value="${escHtml(s.mcp_token ?? "")}" placeholder="留空 = 无鉴权" style="flex:1" /></div>
       <p class="muted" id="st-mcp-status">已停用。</p>
