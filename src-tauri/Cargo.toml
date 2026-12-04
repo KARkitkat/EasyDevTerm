@@ -3,6 +3,7 @@ name = "easydevterm-app"
 version = "0.1.0"
 edition = "2021"
 description = "Multi-session serial/telnet/ssh terminal for router development"
+license = "MIT"
 default-run = "easydevterm-app"
 
 [build-dependencies]

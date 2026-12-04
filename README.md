@@ -86,3 +86,7 @@ cd tools/ptytest && cargo run           # pty 回环演示
 ## 文档
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — 架构、模块、数据流、事件协议、设计取舍(维护必读)
+
+## 许可证
+
+[MIT](LICENSE)
