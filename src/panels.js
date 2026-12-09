@@ -79,6 +79,18 @@ async function defaultTftpDir() {
   return await invoke("tftp_default_dir").catch(() => "");
 }
 
+/// Panel icons (stroke style: 16x16 viewBox, currentColor, 1.3 width, round
+/// caps). Module-level: shared by the TFTP file list and the quick-commands
+/// folder rows - both render functions live in separate scopes.
+const RB_ICONS = {
+  open: `<svg viewBox="0 0 16 16" width="14" height="14"><path d="M6.5 3.5h-3a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-3M9.5 2.5h4v4M13 3 8.5 7.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  rename: `<svg viewBox="0 0 16 16" width="14" height="14"><path d="M8 4v8M4 3h8M4 13h8" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>`,
+  del: `<svg viewBox="0 0 16 16" width="14" height="14"><path d="M2.5 4h11M5.5 4V2.5a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1V4M4 4l.7 9a1 1 0 0 0 1 .9h4.6a1 1 0 0 0 1-.9L12 4M6.5 6.5v5M9.5 6.5v5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  perm: `<svg viewBox="0 0 16 16" width="14" height="14"><rect x="3" y="7" width="10" height="7" rx="1" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>`,
+  folder: `<svg viewBox="0 0 16 16" width="14" height="14"><path d="M1.5 4a1 1 0 0 1 1-1h3.2l1.8 2h5a1 1 0 0 1 1 1v1H4.2a1 1 0 0 0-.97.757L1.5 13.5zm0 0L3.2 13.2a1 1 0 0 0 .97.8h8.9a1 1 0 0 0 .97-.757L15.5 7.4" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  file: `<svg viewBox="0 0 16 16" width="14" height="14"><path d="M3.5 2.5h6L13 6v7.5a.999.999 0 0 1-1 1h-8.5a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1zM9.5 2.5V6H13" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+};
+
 /* ---------- connecting overlay: blocks the whole UI until connect settles ---------- */
 
 let connectLockEl = null;
@@ -725,14 +737,6 @@ export async function showTftpPanel() {
     return { host, port, user, password };
   }
 
-  // File-row icon buttons (stroke style, same family as the download icon).
-  const RB_ICONS = {
-    open: `<svg viewBox="0 0 16 16" width="14" height="14"><path d="M6.5 3.5h-3a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-3M9.5 2.5h4v4M13 3 8.5 7.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
-    rename: `<svg viewBox="0 0 16 16" width="14" height="14"><path d="M8 4v8M4 3h8M4 13h8" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>`,
-    del: `<svg viewBox="0 0 16 16" width="14" height="14"><path d="M2.5 4h11M5.5 4V2.5a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1V4M4 4l.7 9a1 1 0 0 0 1 .9h4.6a1 1 0 0 0 1-.9L12 4M6.5 6.5v5M9.5 6.5v5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
-    perm: `<svg viewBox="0 0 16 16" width="14" height="14"><rect x="3" y="7" width="10" height="7" rx="1" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>`,
-  };
-
   async function browse(path) {
     rbStatus.textContent = `读取 ${path} …`;
     try {
@@ -745,7 +749,7 @@ export async function showTftpPanel() {
         ? entries
             .map(
               (e) =>
-                `<div class="list-item rb-entry" data-name="${e.name}" data-dir="${e.is_dir}">${e.is_dir ? "📁" : "📄"} <span class="rb-name">${e.name}${e.is_dir ? "/" : ""}</span>${e.is_dir ? "" :
+                `<div class="list-item rb-entry" data-name="${e.name}" data-dir="${e.is_dir}">${e.is_dir ? RB_ICONS.folder : RB_ICONS.file} <span class="rb-name">${e.name}${e.is_dir ? "/" : ""}</span>${e.is_dir ? "" :
                   `<button class="rb-dl" title="下载到 PC"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M8 1v8M4.5 5.5 8 9l3.5-3.5M2 11.5V13a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1v-1.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>` +
                   `<button class="rb-dl rb-open" title="下载到本地并用默认编辑器打开,关闭后若有修改则回传设备">${RB_ICONS.open}</button>` +
                   `<button class="rb-dl rb-rename" title="重命名">${RB_ICONS.rename}</button>` +
@@ -2004,7 +2008,7 @@ export async function showCmdsPanel() {
       .map((g) => {
         const items = groups.get(g) ?? [];
         return `
-        <div class="list-item qc-folder" data-group="${encodeURIComponent(g)}" style="cursor:default"><span class="qc-caret" style="cursor:pointer;flex:none;line-height:0"><svg viewBox="0 0 16 16" width="12" height="12" style="transition:transform .15s"><path d="M5 6l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></span> <span style="flex:1"><b>📁 ${g}</b></span> <span class="qc-folder-del muted" title="删除文件夹" style="cursor:pointer">✕</span> <button class="rb-dl qc-folder-edit" title="重命名文件夹"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M11.5 2.5a1.4 1.4 0 0 1 2 2L6 12l-3 1 1-3z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></button></div>
+        <div class="list-item qc-folder" data-group="${encodeURIComponent(g)}" style="cursor:default"><span class="qc-caret" style="cursor:pointer;flex:none;line-height:0"><svg viewBox="0 0 16 16" width="12" height="12" style="transition:transform .15s"><path d="M5 6l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></span> <span style="flex:1;display:flex;align-items:center;gap:6px">${RB_ICONS.folder}<b>${g}</b></span> <span class="qc-folder-del muted" title="删除文件夹" style="cursor:pointer">✕</span> <button class="rb-dl qc-folder-edit" title="重命名文件夹"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M11.5 2.5a1.4 1.4 0 0 1 2 2L6 12l-3 1 1-3z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></button></div>
         <div class="qc-folder-body" data-folder="${encodeURIComponent(g)}">
         ${items
           .map(
