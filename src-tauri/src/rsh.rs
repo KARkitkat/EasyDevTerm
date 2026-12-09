@@ -31,6 +31,12 @@ pub struct RshSession {
     stream: TcpStream,
     /// leftover bytes after the last exec (partially received lines etc.)
     buf: Vec<u8>,
+    /// Set when the peer closed the connection (Ok(0) / connection reset) or
+    /// an exec waited out its whole deadline without a single byte of echo -
+    /// both mean the hidden shell is gone (device rebooted, cable pulled).
+    /// A dead session must be evicted, not reused: every exec on it returns
+    /// empty instantly and the TFTP panel would show blank lists forever.
+    dead: bool,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -64,6 +70,7 @@ fn connect_and_login(host: &str, port: u16, user: &str, pass: &str) -> Result<Rs
     let mut s = RshSession {
         stream,
         buf: Vec::new(),
+        dead: false,
     };
 
     let deadline = Instant::now() + Duration::from_millis(LOGIN_TIMEOUT_MS);
@@ -139,7 +146,11 @@ impl RshSession {
                 .set_read_timeout(Some(gap))
                 .ok();
             match self.stream.read(&mut tmp) {
-                Ok(0) => break,
+                Ok(0) => {
+                    // Peer closed: the hidden shell is gone for good.
+                    self.dead = true;
+                    break;
+                }
                 Ok(n) => {
                     let mut clean = Vec::with_capacity(n);
                     let mut replies = Vec::new();
@@ -153,6 +164,10 @@ impl RshSession {
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => break,
+                Err(ref e) if e.kind() == std::io::ErrorKind::ConnectionReset || e.kind() == std::io::ErrorKind::ConnectionAborted || e.kind() == std::io::ErrorKind::BrokenPipe => {
+                    self.dead = true;
+                    break;
+                }
                 Err(_) => break,
             }
         }
@@ -189,6 +204,12 @@ impl RshSession {
             if collected.contains("__DTE__:") {
                 break;
             }
+        }
+        // A full-window wait with ZERO bytes (not even the echoed command)
+        // means the link is silently gone (device rebooted / cable pulled):
+        // mark dead so the session gets rebuilt instead of serving blanks.
+        if collected.is_empty() {
+            self.dead = true;
         }
         // start marker: "__DTS__" at start of a line (after \n or at pos 0);
         // end marker: "__DTE__:" at start of a line after the start marker.
@@ -243,12 +264,23 @@ fn with_session<T>(
     f: impl Fn(&mut RshSession) -> Result<T, String>,
 ) -> Result<T, String> {
     let mut map = mgr.sessions.lock().unwrap();
+    // A cached session the peer hung up (dead flag) serves empty replies
+    // forever - drop it so this call reconnects fresh.
+    if map.get(&session_key(args)).map(|s| s.dead).unwrap_or(false) {
+        map.remove(&session_key(args));
+    }
     if let Some(s) = map.get_mut(&session_key(args)) {
-        return f(s);
+        let r = f(s);
+        if s.dead {
+            // The exec discovered the link died mid-flight: evict so the
+            // NEXT call reconnects (this one already failed its purpose).
+            map.remove(&session_key(args));
+        }
+        return r;
     }
     let mut s = connect_and_login(&args.host, args.port, &args.user, &args.password)?;
     let r = f(&mut s);
-    if r.is_ok() {
+    if r.is_ok() && !s.dead {
         map.insert(session_key(args), s);
     }
     r
@@ -366,6 +398,11 @@ pub async fn rsh_ls(
         with_session(&mgr, &args, |s| {
             let cmd = format!("echo __DTS__; ls -F {path} 2>&1 | cat; echo __DTE__:$?");
             let out = s.exec_raw(&cmd);
+            if s.dead {
+                // Empty output + dead link: surface it instead of parsing an
+                // empty string into a (valid-looking) empty listing.
+                return Err("设备连接已断开(隐藏 shell),请稍后重试或重新连接".into());
+            }
             if out.contains("No such file") || out.contains("not found") {
                 return Err(format!("路径不存在: {path}"));
             }
