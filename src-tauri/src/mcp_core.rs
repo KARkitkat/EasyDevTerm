@@ -206,6 +206,30 @@ pub fn read_advance(sess: &McpSession, after: Option<u64>, timeout: Duration) ->
     (guard.clone(), bytes)
 }
 
+/// Collect output for `wait` milliseconds from the server-side cursor:
+/// read_advance until the deadline, accumulating bytes. Ends when a read
+/// finds nothing - either the window expired untouched, or data already
+/// came and a trailing empty read confirms no more is coming (so a fast
+/// command's reply isn't stretched to the full window).
+pub fn read_collect(sess: &McpSession, wait: Duration) -> (SessionBuffer, Vec<u8>) {
+    let deadline = Instant::now() + wait;
+    let mut out = Vec::new();
+    let mut snap = None;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let (s, bytes) = read_advance(sess, None, deadline - now);
+        snap = Some(s);
+        if bytes.is_empty() {
+            break; // window over, or no more data after what we got
+        }
+        out.extend_from_slice(&bytes);
+    }
+    (snap.unwrap_or_else(|| sess.snapshot()), out)
+}
+
 /// Strip ANSI escape sequences: CSI (ESC[...final), OSC (ESC]...BEL or
 /// ESC\), and two-byte ESC sequences. Text bytes pass through untouched.
 pub fn strip_ansi(input: &[u8]) -> Vec<u8> {
@@ -387,12 +411,13 @@ pub fn tools_schema() -> Vec<serde_json::Value> {
         ),
         schema(
             "session_write",
-            "向会话写数据。data_text 发文本(默认末尾补 \\r\\n,append_newline=false 不补),data_base64 发原始字节。返回 ok",
+            "向会话写数据。data_text 发文本(默认末尾补 \\r\\n,append_newline=false 不补),data_base64 发原始字节。wait_ms>0 时写完等待并收集该窗口内的输出直接返回(推荐发命令时带 wait_ms=1000~2000,一次拿结果,无需再 session_read);窗口不够时末尾无提示符,再调 session_read 补读。wait_ms 缺省 0:仅发送,返回 ok",
             serde_json::json!({
                 "id": { "type": "integer", "description": "会话 id" },
                 "data_text": { "type": "string", "description": "要发送的文本" },
                 "append_newline": { "type": "boolean", "description": "data_text 末尾追加 \\r\\n,默认 true" },
                 "data_base64": { "type": "string", "description": "base64 编码的原始字节(与 data_text 二选一)" },
+                "wait_ms": { "type": "integer", "description": "写后等待并收集输出的毫秒数,默认 0 不等待,上限 10000;>0 时结果直接是期间收到的输出文本" },
             }),
             &["id"],
         ),

@@ -18,6 +18,10 @@ import {
 const main = document.getElementById("main");
 let panel = null;
 
+// GitHub mark (octocat silhouette path from Primer octicons, MIT-licensed)
+// for the settings page's repo link.
+const GITHUB_SVG = `<svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M8 0c4.42 0 8 3.58 8 8a8.013 8.013 0 0 1-5.45 7.59c-.4.08-.55-.17-.55-.38 0-.27.01-1.13.01-2.2 0-.75-.25-1.23-.54-1.48 1.78-.2 3.65-.88 3.65-3.95 0-.88-.31-1.59-.82-2.15.08-.2.36-1.02-.08-2.12 0 0-.67-.22-2.2.82-.64-.18-1.32-.27-2-.27-.68 0-1.36.09-2 .27-1.53-1.03-2.2-.82-2.2-.82-.44 1.1-.16 1.92-.08 2.12-.51.56-.82 1.28-.82 2.15 0 3.06 1.86 3.75 3.64 3.95-.23.2-.44.55-.51 1.07-.46.21-1.61.55-2.33-.66-.15-.24-.6-.83-1.23-.82-.67.01-.27.38.01.53.34.19.73.9.82 1.13.16.45.68 1.31 2.69.94 0 .67.01 1.3.01 1.49 0 .21-.15.45-.55.38A7.995 7.995 0 0 1 0 8c0-4.42 3.58-8 8-8Z"/></svg>`;
+
 let panelGen = 0; // bumped on every ensurePanel: lets timers detect panel swap
 function ensurePanel(title) {
   if (!panel) {
@@ -2249,7 +2253,30 @@ export async function showSettingsPanel() {
     </div>
 
     <p class="muted" id="st-status">改动即自动保存。</p>
+
+    <div class="settings-card" id="st-about">
+      <p style="margin:0 0 8px">此软件 MIT 开源。<a href="#" id="st-about-gh" title="打开 GitHub 仓库" style="color:var(--accent)">点击此处</a><a href="#" aria-hidden="true" tabindex="-1" style="display:inline-flex;vertical-align:-3px;margin-left:2px;color:var(--accent)" class="st-about-gh-link">${GITHUB_SVG}</a>看看有没有更新或者点一个 star。</p>
+      <p class="muted" style="margin:0" id="st-about-ver">版本:…,构建时间:…</p>
+    </div>
   `;
+
+  // about card: repo link in the default browser + version/build-time line
+  // ("点击此处" text and the GitHub mark both open the repo)
+  const openRepo = () => invoke("open_url_browser", { url: "https://github.com/KARkitkat/EasyDevTerm" });
+  p.querySelector("#st-about-gh").addEventListener("click", (e) => {
+    e.preventDefault();
+    openRepo();
+  });
+  p.querySelector(".st-about-gh-link").addEventListener("click", (e) => {
+    e.preventDefault();
+    openRepo();
+  });
+  invoke("build_info").then(([ver, unix]) => {
+    const t = unix
+      ? new Date(unix * 1000).toLocaleString("sv-SE").replace("T", " ")
+      : "未知";
+    p.querySelector("#st-about-ver").textContent = `版本:${ver},构建时间:${t}`;
+  }).catch(() => {});
 
   const rulesEl = p.querySelector("#st-al-rules");
   const globalBody = p.querySelector("#st-al-global-body");
@@ -2386,30 +2413,90 @@ export async function showSettingsPanel() {
   function mcpPrompt(port) {
     return `# DevTerm 设备操作(本机 MCP)
 
-通过 mcp__devterm__* 工具操作用户电脑上 DevTerm 程序里的串口/Telnet 设备。7 个工具:
+## 铁律（先读完再动手,违反任何一条都会浪费时间试错)
+
+1. 只用 POST http://127.0.0.1:${port}/mcp 这一个端点。没有 /rpc /api /sse 等其他路径,
+   不要探测;404 = 路径错了,回到 /mcp。
+2. 只用本机 HTTP 直调。没有挂进会话的 mcp__devterm__* 工具不要找,不做端口转发,
+   不写脚本文件——一行命令就够了。
+3. 每次调用都是独立请求:服务器无状态,不需要 initialize,直接 tools/call。
+   发了 notifications 只会得到 202 空响应,那是正常的,不要等 content。
+4. 工具返回空文本 ≠ 协议坏了。session_list 空 = 没有会话;session_read 空 = 无新数据。
+   不要因此去补握手、换 Accept 头、怀疑序列化。
+5. 401 Unauthorized = 用户开了共享密钥,请用户给 token,请求加
+   Authorization: Bearer <token> 头。
+
+## 调用模板(唯一写法,只换 name/arguments)
+
+每次调用独立开 shell,函数和变量不跨调用存活,直接每次贴这条改参数:
+
+    $r = Invoke-RestMethod -Uri 'http://127.0.0.1:${port}/mcp' -Method Post -ContentType 'application/json' -Body '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"session_write","arguments":{"id":4,"data_text":"uname -a","wait_ms":1500}}}'; $r.result.content.text
+
+- 用 Invoke-RestMethod(自动解析 JSON),不要 Invoke-WebRequest,不要 curl.exe 转义
+  (转义后的命令含空格或 && 会被 PowerShell 撕碎,报 parse error)
+- id 随便填(1 就行),不用递增管理;PowerShell 不支持 & 并行,顺序操作分两次调用
+- 首次想验证服务活着,可发一次 method=initialize,返回 serverInfo "devterm" 即通;
+  不发也能直接调工具
+
+## 工具(7 个)
 - serial_list: 列串口。每行: 名称 类型 描述 vid/pid
 - serial_open(port, baud_rate?=115200): 开串口,返回 session_id=N
 - telnet_open(host, port?=23): 开 telnet,返回 session_id=N
 - session_list: 列全部会话(含用户在界面里开的),每行: id 类型 标签 状态
-- session_write(id, data_text): 发文本,默认自动补 \\r\\n(append_newline=false 不补)
-- session_read(id, timeout_ms?=1000, after?): 读输出,返回纯文本
+- session_write(id, data_text, wait_ms?): 发文本(默认补 \\r\\n,append_newline=false 不补)。
+  wait_ms>0 时写完等待并收集窗口内输出直接返回(上限 10000,超出静默截断);
+  缺省 0 仅发送,返回 ok
+- session_read(id, timeout_ms?=1000, after?): 读输出,返回纯文本;调用本身阻塞等待新数据
 - session_close(id): 关闭并释放
 
-连接与标签:
+## 执行命令:一体式优先(最重要)
+
+**默认所有命令执行都用 session_write 带 wait_ms,一次调用拿回显+结果+提示符,
+不要拆成 write+read 两步:**
+
+    {"name":"session_write","arguments":{"id":4,"data_text":"uname -a","wait_ms":1500}}
+
+返回即窗口内收到的全部输出(与 session_read 同样清洗),例如:
+
+    uname -a
+    Linux MeshLink 4.4.0 #122 SMP PREEMPT armv7l GNU/Linux
+    root@MeshLink:~#
+
+- 调用本身精确耗时 ≈ wait_ms(固定窗口,数据早到也等满)——响应慢是设计如此,
+  不是卡死;不要为此改小 wait_ms 或反复重试
+- 末尾提示符出现 = 执行完成;游标自动推进,下次调用只返回新内容,不重复
+- 窗口内设备完全无输出 → 返回 "ok":只代表发送成功,不代表命令有回显
+  (cd 这类无输出命令属正常);不确定就用 session_read(id, timeout_ms=1000) 探一下
+- 返回末尾没有提示符 = 输出没吐完(如 dmesg 刷屏),继续 session_read 补读即可
+- 返回末尾出现 [devterm: session closed ...] = 等待期间会话关了,重开再操作
+- 慢设备/大输出把 wait_ms 给到 2000~5000
+
+**仅两种情况不带 wait_ms:**
+- 明确只写不关心回复(纯注入、按 Ctrl-C 等) → session_write 不带 wait_ms,返回 ok
+- 明确只读(补读长输出、回放历史) → session_read
+
+## 连接与标签
 - AI 新建的连接会在用户界面自动出现新标签页(带 AI 徽标),用户可见可交互,
   与人工新建完全一致;操作用户已开的会话前先向用户说明
 - serial_open/telnet_open 最长阻塞约 10 秒等待界面建连,失败返回原因
+- host/port 不明时先问用户目标地址,或用 session_list 看用户已开的会话标签
+- 新开 telnet 首次 read 常直接含登录全过程(凭据程序侧自动处理,不要发用户名密码)
 
-session_read 规则:
+## session_read 规则
 - 返回即设备原文(ANSI 已剥离,换行已规整为 \\n);空文本 = 无新数据
 - 省略 after:从上次读取处自动续读(推荐,无需记账)
 - after=0: 回放全部历史;显式 after: 从该绝对位置读
 - 会话关闭/缓冲丢弃时末尾附一行 [devterm: ...]
 
-标准操作循环:
-1. write 发命令 → read(timeout_ms=2000) 读结果
-2. 读到提示符结尾(如 root@xxx:~# )即执行完成;未结束继续 read
-3. 用 session_list 可看到用户界面里已开的会话,直接用其 id 操作(读写同一条流)
+## 排错
+- 连接拒绝: DevTerm 未运行,或设置里 MCP 服务未开启 → 请用户开
+- 401: 设置里开了共享密钥 → 带 Bearer token
+- 404: 路径不是 /mcp
+- JSON parse error: Body 里的引号被 PowerShell 吃了 → 回到模板原样贴
+- 报「解析 <地址> 失败: 不知道这样的主机」= 地址写错或缺一段
+  (如 192.168.11 应为 192.168.123.11),和用户确认完整 IP 再开,不要猜
+- 会话一直 connecting: 目标地址不通(ping/查 IP 端口),不是 MCP 的问题
+- 控制台中文乱码: 只是 PowerShell 显示编码问题,JSON 本身是 UTF-8,不影响解析
 
 注意: MCP 端口 ${port},仅本机可用;DevTerm 未运行或服务未开启时工具不可用。`;
   }

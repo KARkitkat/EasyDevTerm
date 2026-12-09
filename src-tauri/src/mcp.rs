@@ -13,8 +13,8 @@ use serde_json::json;
 
 pub use crate::mcp_core::McpSession;
 use crate::mcp_core::{
-    arg_u64, handle_rpc, normalize_newlines, read_advance, strip_ansi, ToolBackend,
-    READ_TIMEOUT_CAP_MS,
+    arg_u64, handle_rpc, normalize_newlines, read_advance, read_collect, strip_ansi, ToolBackend,
+    SessionBuffer, READ_TIMEOUT_CAP_MS,
 };
 use crate::serial::{base64_decode, EventSink};
 use crate::session::{SessionManager, SessionState};
@@ -412,6 +412,27 @@ fn not_found(id: u32) -> String {
     format!("session not found: {id}")
 }
 
+/// Shared cleanup for AI-facing output (session_read and session_write's
+/// wait_ms collection): ANSI off, CRLF -> LF, plus the same conditional
+/// footnotes for close/buffer-drop. `explicit_after` = the caller pinned its
+/// own read position (replay); it knows its position, so the skipped
+/// footnote keys on the drop alone for it, on the cursor otherwise.
+fn format_read_text(snap: &SessionBuffer, bytes: &[u8], explicit_after: bool) -> String {
+    let mut text = normalize_newlines(&strip_ansi(bytes));
+    if snap.state == "closed" || snap.state == "error" {
+        let reason = if snap.close_reason.is_empty() { "unknown" } else { &snap.close_reason };
+        text.push_str(&format!("\n[devterm: session {} ({reason})]", snap.state));
+    }
+    let window_start = snap.total - snap.len() as u64;
+    if snap.dropped > 0 && (explicit_after || snap.cursor > window_start) {
+        text.push_str(&format!(
+            "\n[devterm: skipped {} bytes (buffer cap)]",
+            snap.dropped
+        ));
+    }
+    text
+}
+
 impl<'a> ToolBackend for ToolDispatch<'a> {
     fn serial_list(&self) -> Result<String, String> {
         let ports = crate::serial::serial_list();
@@ -498,6 +519,10 @@ impl<'a> ToolBackend for ToolDispatch<'a> {
         } else {
             return Err("need data_text or data_base64".into());
         };
+        let wait_ms = arg_u64(args, "wait_ms").unwrap_or(0).min(READ_TIMEOUT_CAP_MS);
+        let send = |tx: &std::sync::mpsc::SyncSender<Vec<u8>>| -> Result<(), String> {
+            tx.try_send(data.clone()).map_err(|e| format!("队列写入失败: {e}"))
+        };
         let q = crate::serial::PORT_REGISTRY
             .lock()
             .unwrap()
@@ -505,20 +530,34 @@ impl<'a> ToolBackend for ToolDispatch<'a> {
             .cloned();
         if let Some(entry) = q {
             let entry = entry.lock().unwrap();
-            entry
-                .write_tx
-                .try_send(data)
-                .map_err(|e| format!("队列写入失败: {e}"))?;
-            self.state.mirror(id).map(|m| m.mark_touched());
+            send(&entry.write_tx)?;
+        } else {
+            let q = crate::telnet::TELNET_REGISTRY.lock().unwrap().get(&id).cloned();
+            if let Some(tx) = q {
+                send(&tx)?;
+            } else {
+                return Err(not_found(id));
+            }
+        }
+        self.state.mirror(id).map(|m| m.mark_touched());
+        if wait_ms == 0 {
             return Ok("ok".into());
         }
-        let q = crate::telnet::TELNET_REGISTRY.lock().unwrap().get(&id).cloned();
-        if let Some(tx) = q {
-            tx.try_send(data).map_err(|e| format!("队列写入失败: {e}"))?;
-            self.state.mirror(id).map(|m| m.mark_touched());
-            return Ok("ok".into());
+        // wait_ms > 0: collect the window's output into the reply itself.
+        // Blocking here is fine: we're on the HTTP worker thread (one per
+        // connection), not the Tauri IPC UI thread.
+        match self.state.mirror(id) {
+            Some(m) => {
+                let (snap, bytes) = read_collect(&m, Duration::from_millis(wait_ms));
+                if bytes.is_empty() {
+                    Ok("ok".into())
+                } else {
+                    m.mark_touched();
+                    Ok(format_read_text(&snap, &bytes, false))
+                }
+            }
+            None => Ok("ok (no mirror buffer; output not collected)".into()),
         }
-        Err(not_found(id))
     }
 
     fn session_read(&self, args: &serde_json::Value) -> Result<String, String> {
@@ -535,26 +574,7 @@ impl<'a> ToolBackend for ToolDispatch<'a> {
         if !bytes.is_empty() {
             sess.mark_touched();
         }
-        // Cleanup for AI consumption: ANSI off, CRLF -> LF, lossy UTF-8.
-        let mut text = normalize_newlines(&strip_ansi(&bytes));
-        // Conditional footnotes: only when something noteworthy happened.
-        if snap.state == "closed" || snap.state == "error" {
-            let reason = if snap.close_reason.is_empty() { "unknown" } else { &snap.close_reason };
-            text.push_str(&format!("\n[devterm: session {} ({reason})]", snap.state));
-        }
-        if snap.dropped > 0 && after.is_none() {
-            // The cursor was sitting before the window start: this read
-            // skipped bytes. After-an-explicit-after callers asked for a
-            // specific range and know their own position.
-            let window_start = snap.total - snap.len() as u64;
-            if snap.cursor > window_start || after.is_some() {
-                text.push_str(&format!(
-                    "\n[devterm: skipped {} bytes (buffer cap)]",
-                    snap.dropped
-                ));
-            }
-        }
-        Ok(text)
+        Ok(format_read_text(&snap, &bytes, after.is_some()))
     }
 
     fn session_close(&self, args: &serde_json::Value) -> Result<String, String> {

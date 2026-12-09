@@ -534,3 +534,90 @@ mod longformat_tests {
         );
     }
 }
+
+// ---------------- MCP read_collect (session_write wait_ms) tests ----------
+
+#[cfg(test)]
+mod read_collect_tests {
+    use crate::mcp_core::{read_collect, McpSession};
+    use std::time::Duration;
+
+    #[test]
+    fn collects_existing_data_within_window() {
+        let s = McpSession::new();
+        s.push_data(b"echo hi\r\nhi\r\n");
+        let start = std::time::Instant::now();
+        let (snap, bytes) = read_collect(&s, Duration::from_millis(300));
+        // Fixed-window contract: the call always waits out the full wait_ms
+        // (predictable pacing; output from slow devices may arrive in
+        // batches), collecting everything that shows up.
+        assert!(start.elapsed() >= Duration::from_millis(290), "took {:?}", start.elapsed());
+        assert_eq!(bytes, b"echo hi\r\nhi\r\n".to_vec());
+        assert_eq!(snap.cursor, bytes.len() as u64);
+    }
+
+    #[test]
+    fn merges_batches_arriving_in_sequence() {
+        let s = McpSession::new();
+        let w = s.clone();
+        let push = std::thread::spawn(move || {
+            w.push_data(b"first ");
+            std::thread::sleep(Duration::from_millis(80));
+            w.push_data(b"second");
+        });
+        let (_snap, bytes) = read_collect(&s, Duration::from_millis(1000));
+        push.join().unwrap();
+        assert_eq!(bytes, b"first second".to_vec());
+    }
+
+    #[test]
+    fn empty_window_returns_nothing_after_full_wait() {
+        let s = McpSession::new();
+        let start = std::time::Instant::now();
+        let (snap, bytes) = read_collect(&s, Duration::from_millis(150));
+        assert!(start.elapsed() >= Duration::from_millis(140), "took {:?}", start.elapsed());
+        assert!(bytes.is_empty());
+        assert_eq!(snap.cursor, 0); // nothing read, cursor stays
+    }
+
+    #[test]
+    fn late_data_within_window_is_included() {
+        let s = McpSession::new();
+        let w = s.clone();
+        let push = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            w.push_data(b"late output");
+        });
+        let (_snap, bytes) = read_collect(&s, Duration::from_millis(2000));
+        push.join().unwrap();
+        assert_eq!(bytes, b"late output".to_vec());
+    }
+
+    #[test]
+    fn zero_window_returns_immediately() {
+        let s = McpSession::new();
+        let start = std::time::Instant::now();
+        let (_snap, bytes) = read_collect(&s, Duration::from_millis(0));
+        assert!(start.elapsed() < Duration::from_millis(100));
+        assert!(bytes.is_empty());
+    }
+
+    #[test]
+    fn keeps_reading_after_data_spurt_ends() {
+        // Output arrives in one spurt, then more follows after a pause:
+        // the window only ends when a read finds nothing, then the clock
+        // still has to run out - late tail is captured too.
+        let s = McpSession::new();
+        let w = s.clone();
+        let push = std::thread::spawn(move || {
+            w.push_data(b"part1 ");
+            std::thread::sleep(Duration::from_millis(150));
+            w.push_data(b"part2 ");
+            std::thread::sleep(Duration::from_millis(150));
+            w.push_data(b"part3");
+        });
+        let (_snap, bytes) = read_collect(&s, Duration::from_millis(2000));
+        push.join().unwrap();
+        assert_eq!(bytes, b"part1 part2 part3".to_vec());
+    }
+}
