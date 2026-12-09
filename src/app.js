@@ -13,6 +13,8 @@ try {
   if (ver) {
     document.getElementById("app-ver").textContent = `v${ver}`;
     document.title = `EasyDevTerm v${ver}`;
+    const tbTitle = document.getElementById("tb-title");
+    if (tbTitle) tbTitle.textContent = `EasyDevTerm v${ver}`;
   }
   // apply saved appearance (zoom / fonts / colors) once settings are readable
   const s = await invoke("settings_get").catch(() => null);

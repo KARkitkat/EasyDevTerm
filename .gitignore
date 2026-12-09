@@ -24,3 +24,6 @@ tools/*/target/
 
 # local debug screenshots
 .shots/
+
+# local edit backups
+backup/

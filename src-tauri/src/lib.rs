@@ -9,6 +9,7 @@ mod settings;
 mod telnet;
 mod tftp;
 mod webview_check;
+mod winframe;
 
 use std::sync::Arc;
 use tauri::Manager;
@@ -224,6 +225,11 @@ pub fn run() {
             cmds::cmds_list,
             cmds::cmds_save,
             cmds::cmds_path_str,
+            winframe::win_drag,
+            winframe::win_minimize,
+            winframe::win_toggle_maximize,
+            winframe::win_close,
+            winframe::win_toggle_topmost,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

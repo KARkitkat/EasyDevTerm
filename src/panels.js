@@ -91,6 +91,42 @@ const RB_ICONS = {
   file: `<svg viewBox="0 0 16 16" width="14" height="14"><path d="M3.5 2.5h6L13 6v7.5a.999.999 0 0 1-1 1h-8.5a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1zM9.5 2.5V6H13" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
 };
 
+/* ---------- custom titlebar (decorations: false) ---------- */
+
+// Wire the window chrome: titlebar drag + double-click maximize, pin
+// (always-on-top) sitting left of the min/max/close buttons (the old native
+// - □ × position). Drag goes through win_drag (Rust start_dragging runs a
+// modal move loop after the first mousedown); the buttons are plain clicks.
+function initTitlebar() {
+  const bar = document.getElementById("titlebar");
+  const btns = document.getElementById("tb-btns");
+  const pin = document.getElementById("btn-pin");
+
+  bar.addEventListener("mousedown", (e) => {
+    if (e.button !== 0 || btns.contains(e.target)) return;
+    e.preventDefault();
+    // e.detail === 2 is the double-click; start_dragging would swallow it,
+    // so route it to maximize toggle instead.
+    if (e.detail === 2) {
+      invoke("win_toggle_maximize");
+      return;
+    }
+    invoke("win_drag");
+  });
+
+  const on = (id, cmd) =>
+    document.getElementById(id).addEventListener("click", () => invoke(cmd));
+  on("btn-min", "win_minimize");
+  on("btn-max", "win_toggle_maximize");
+  on("btn-close", "win_close");
+
+  // Pin toggles always-on-top; the returned state lights the glyph.
+  pin.addEventListener("click", async () => {
+    const state = await invoke("win_toggle_topmost").catch(() => null);
+    if (state !== null) pin.classList.toggle("pinned", state);
+  });
+}
+
 /* ---------- connecting overlay: blocks the whole UI until connect settles ---------- */
 
 let connectLockEl = null;
@@ -1920,6 +1956,7 @@ export function initPanels() {
   document.getElementById("btn-tftp").addEventListener("click", showTftpPanel);
   document.getElementById("btn-cmds").addEventListener("click", showCmdsPanel);
   document.getElementById("btn-settings").addEventListener("click", showSettingsPanel);
+  initTitlebar();
 
   // AI badge poll: tabs attached to an MCP session get the badge; the
   // settings button carries it while the MCP server is running.
