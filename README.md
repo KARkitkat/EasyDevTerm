@@ -79,7 +79,7 @@ cargo zigbuild --release     --target x86_64-pc-windows-gnu      # 正式包
 
 ```bash
 source env.sh
-cd tools/hosttest && cargo test --lib   # 42 项单测(IAC/base64/ls 解析/TFTP 包/MCP 缓冲与分发)
+cd tools/hosttest && cargo test --lib   # 48 项单测(IAC/base64/ls 解析/TFTP 包/MCP 缓冲与分发)
 cd tools/ptytest && cargo run           # pty 回环演示
 ```
 

@@ -42,23 +42,23 @@
 | `src/app.js` | 22 | 入口:IPC 自检 → `initPanels()` |
 | `src/ipc.js` | 17 | `invoke()` 包装;轻量 `channel()`(见 §5.1) |
 | `src/terminals.js` | 324 | xterm 实例 + 标签页管理 + AI 徽标;会话桥接钩子 `window.__devterm*` |
-| `src/panels.js` | 2478 | 五个面板全部 UI 逻辑(连接/发现/TFTP/快捷命令/设置,含 MCP 卡片与徽标/待办打开轮询) |
+| `src/panels.js` | 2643 | 五个面板全部 UI 逻辑(连接/发现/TFTP/快捷命令/设置,含 MCP 卡片与徽标/待办打开轮询) |
 | `src/autologin.js` | 93 | 自动登录状态机(提示符触发,纯逻辑无 DOM/IPC) |
-| `src/style.css` | 164 | 布局(侧边栏/标签/面板 flex)与列表滚动、拖柄样式 |
+| `src/style.css` | 183 | 布局(侧边栏/标签/面板 flex)与列表滚动、拖柄样式 |
 | `src/assets/vendor/` | — | xterm.js / addon-fit UMD dist(npm tgz 解包,无构建) |
 | `src-tauri/src/session.rs` | 195 | 传输无关会话抽象与生命周期管理(`spawn_session_task_sink` 泛型事件槽) |
 | `src-tauri/src/serial.rs` | 350 | 串口传输 + 单 IO 循环 + 注册表 + `EventSink`/`ChannelSink` |
 | `src-tauri/src/telnet.rs` | 265 | Telnet 传输 + IAC 过滤 + 注册表 |
-| `src-tauri/src/mcp.rs` | 575 | MCP 服务器:手写 HTTP + 7 工具实现 + MirrorSink/TeeSink + 启停 watcher + UI 代执行打开队列 |
-| `src-tauri/src/mcp_core.rs` | 740 | MCP 纯逻辑:环形缓冲(绝对偏移+游标)/ANSI 剥离/JSON-RPC 分发/工具 schema;hosttest 直含测试 |
-| `src-tauri/src/rsh.rs` | 362 | 隐藏 Telnet shell(登录/标记法 exec/ls 解析) |
-| `src-tauri/src/tftp.rs` | 921 | RFC1350 编解码、服务端、客户端、目录辅助 |
+| `src-tauri/src/mcp.rs` | 595 | MCP 服务器:手写 HTTP + 7 工具实现 + MirrorSink/TeeSink + 启停 watcher + UI 代执行打开队列 |
+| `src-tauri/src/mcp_core.rs` | 765 | MCP 纯逻辑:环形缓冲(绝对偏移+游标)/ANSI 剥离/JSON-RPC 分发/工具 schema;hosttest 直含测试 |
+| `src-tauri/src/rsh.rs` | 414 | 隐藏 Telnet shell(登录/标记法 exec/ls 解析/断线自愈) |
+| `src-tauri/src/tftp.rs` | 1002 | RFC1350 编解码、服务端(事件广播+in-flight 表)、客户端、目录辅助 |
 | `src-tauri/src/discover.rs` | 359 | 网卡枚举、网段扫描、源 IP 探测、Win32 文件对话框 |
 | `src-tauri/src/webview_check.rs` | 115 | 启动前 WebView2 运行时检测(缺失时 TaskDialog 引导下载/退出) |
 | `src-tauri/src/settings.rs` | 268 | config.json 读写(SettingsStore,含 mcp_* 字段) |
 | `src-tauri/src/cmds.rs` | 60 | cmds.json 读写 |
-| `src-tauri/src/lib.rs` | 215 | 模块注册、State 管理、42 个命令、MCP 启停 watcher |
-| `tools/hosttest/` | ~700 | 纯逻辑单测 42 项(宿主运行):IAC/base64/ls 解析/TFTP 包/标记提取/MCP 缓冲与分发(**`#[path]` 直含 `mcp_core.rs` 测真代码**) |
+| `src-tauri/src/lib.rs` | 230 | 模块注册、State 管理、IPC 命令、MCP 启停 watcher |
+| `tools/hosttest/` | ~700 | 纯逻辑单测 48 项(宿主运行):IAC/base64/ls 解析/TFTP 包/标记提取/MCP 缓冲与分发/read_collect(**`#[path]` 直含 `mcp_core.rs` 测真代码**) |
 | `tools/ptytest/` | ~120 | pty 回环集成测试(验证串口轮询模式正确性) |
 
 ## 3. 后端模块详解
@@ -107,7 +107,7 @@
 
 **生命周期**:`lib.rs spawn_mcp_thread`(独立线程!曾丢失 `thread::spawn` 致启动即死循环卡死主线程)每 100ms 检查 `(enabled, port, token)`,变化即 drop 旧 listener 重绑(修复了关了再开 bind 失败静默);非阻塞 accept 每轮一次。`mcp_status` 返回 `on/starting/off/failed` 四态供设置面板显示
 
-**工具集**(7 个):`serial_list` / `serial_open` / `telnet_open` / `session_list` / `session_write` / `session_read` / `session_close`,一行式纯文本响应(如 `session_id=4`、每会话一行三列表)。设置面板 MCP 卡片提供「复制提示词」:生成 AI 规则文本(工具用法 + 读语义 + 提示符判断),粘贴进 CLAUDE.md 等规则文件即可让 AI 学会使用
+**工具集**(7 个):`serial_list` / `serial_open` / `telnet_open` / `session_list` / `session_write` / `session_read` / `session_close`,一行式纯文本响应(如 `session_id=4`、每会话一行三列表)。`session_write` 支持可选 `wait_ms`:写完等满窗口收集设备输出直接返回(`mcp_core::read_collect`,固定窗口语义),一次调用完成发命令+拿结果,省一次 read 往返;缺省 0 行为不变。设置面板 MCP 卡片提供「复制提示词」:生成 AI 规则文本(工具用法 + 读语义 + 提示符判断),粘贴进 CLAUDE.md 等规则文件即可让 AI 学会使用
 
 **UI 代执行打开**(AI 开连接 = 界面出标签):`serial_open`/`telnet_open` 工具不再后端直开,而是组装 `McpOpenReq` 入 `McpState.pending` 并阻塞在 `recv_timeout(10s)`(兜底,典型 <1s);前端 500ms 轮询 `mcp_pending_opens`(**认领语义**:取出即从 pending 移除)→ 调用现有 `openTelnet`/`openSerial({viaMcp:true})` → `mcp_open_done` 回传 sid/错误。这样标签、xterm、TeeSink、autoLogin 与人工新建完全一致;viaMcp 与人工仅三处差异:**不弹全屏连接遮罩**、**不入 device_history**、**标签自带 AI 徽标**。`claimed` 表在超时后清 channel,迟到的 mcp_open_done 静默丢弃
 
@@ -121,12 +121,17 @@
 - **标记法 exec**(`exec_raw`):发送 `echo __DTS__; <cmd>; echo __DTE__:$?`,收集输出直到出现 `__DTE__:`,然后提取
   - **提取必须按行首锚定**:telnetd 会回显整条命令,回显行内本身就含 `__DTS__`/`__DTE__` 字样;按"标记前必须是 `\n`/`\r`/串首"匹配才能跳过回显。提取结果再 `trim_start_matches(['\r','\n'])`
 - **`ls -F` 双格式解析**(`parse_ls_f`):设备的 ls 在管道下可能输出裸名(`bin/`、`sh*`、`ipc_ioos=`)或长格式(`srw------- 1 root root 0 ... ipc_ioos`)。长格式判定:首 token ≥9 字符、首字符 ∈ `-dl sbcp`、其余 ∈ `rwxstST-`;文件名取最后一个 token,类型取权限串首字符,剥除 `=`/`*`/`@` 后缀
-- 会话按 IP 缓存于 `RshManager`(Arc 全局),失效(执行出错)自动重连
+- **断线自愈**(`RshSession.dead` 标志):对端关闭(Ok(0))、连接重置/中止,或 exec 整窗零字节(静默断链:write 入 TCP 缓冲但对端已消失)时置位;`with_session` 命中缓存先查 dead 即驱逐,执行中发现死亡同样驱逐,下次调用自动重连重登录。`rsh_ls` 死链时返回明确错误而非空列表(否则死会话的空输出会被 parse 成合法空目录,设备恢复后面板永远空白——修复前的真实 bug)
+- 会话按 IP+端口+凭据缓存于 `RshManager`(Arc 全局)
 - 命令: `rsh_exec`(任意命令)、`rsh_pwd`(浏览器初始目录)、`rsh_ls`
 
 ### 3.6 tftp.rs — TFTP 服务端与客户端
 
 **协议编解码**(纯函数,hosttest 有镜像测试):`parse_request`(RRQ/WRQ + blksize 选项)、`make_data/ack/error/oack`、`parse_ack/oack/error`。
+
+**事件广播**:传输事件不再单发一个 Channel——`tftp_server_start` 对已运行的服务端不报错,而是把新通道挂入全局广播列表(`EVENT_SINKS`),每个事件 `broadcast` 给全部通道(死通道自动剔除)。前端所有流程(上传/下载/打开/手动启停)共用一个面板级通道(`xferEventChannel` 单例),传输记录行与遮罩同源实时,与服务端由谁启动无关。
+
+**in-flight 表**(`IN_FLIGHT` 全局 + `tftp_in_flight` 命令):活动传输快照 `{dir, file, bytes, total}`,RAII guard(`FlightGuard`)保证任意提前 return 都会清除;前端保留作排查辅助,主数据源是事件。
 
 **服务端** `tftp_server_start`(`tftp.rs:224` 附近):
 
@@ -187,7 +192,8 @@
 - **新建连接** `showConnectPanel(mode)`:串口/Telnet 双标签;`handleSessionEvent` 统一分发 data/state 事件(data 同时喂给自动登录状态机,见 §4.4)。成功连接(表单/历史条目/发现面板共用 `openSerial`/`openTelnet`)自动经 `history_add` 记录设备并 `autoLogin.begin` 挂自动登录;面板底部「最近连接」区块(`renderDeviceHistory`,位于「重新扫描」按钮之下)点击即用存储参数重连,附「清除」按钮
 - **发现设备** `showDiscoverPanel`:网卡下拉 + 端口输入(变更即持久化)+ 流式扫描(`found` 事件即时添加条目)+ 扫描所有.1;按钮 tooltip 动态生成"扫描 ip.* 的 1~254 的 N 端口"
 - **TFTP** `showTftpPanel`(最复杂):
-  - 路由器文件浏览(顶部):跟随当前窗口(telnet 活动时自动填 IP:端口、已存密码则自动连接)→ `rsh_pwd` 定初始目录 → `rsh_ls` 列表(📁/📄 + ⬇ 图标按钮);`上传` 全宽按钮位于列表与拖柄之间
+  - 路由器文件浏览(顶部):跟随当前窗口(telnet 活动时自动填 IP:端口、已存密码则自动连接)→ `rsh_pwd` 定初始目录 → `rsh_ls` 列表(RB_ICONS.folder/file 描边 SVG + ⬇ 图标按钮);`上传` 全宽按钮位于列表与拖柄之间
+  - **传输遮罩**(`uploadLock*` + `#rb-list-wrap`):上传/下载/编辑器打开期间半透明盖住路径行与文件列表(拦截刷新/浏览——隐藏 shell 串行,传输中排队的 ls 会 5s 超时空返回把列表刷空);进度文字与传输记录同源(同一事件回调);撤除唯一依据是传输记录行落定(`activeTransfers` 集合),完成后 `browse(cwd)` 刷新
   - TFTP 服务端:目录/端口/启停(端口回退解析见 §3.6)
   - 串口命令助手:上传卡片(选文件路径 + 网卡 IP → `tftp -g -l name ip`,文件 `tftp_copy_in` 入服务目录)/ 下载卡片(文件名 + IP → `tftp -p -l name ip`);两卡片独立记忆 IP;动作:复制命令 或 发送到串口会话(经 `__devtermSendToSession`,可见执行)
   - 传输记录:**按文件一行**(`transferRows: Map<dir:file, element>`,服务端事件原地更新 `[0%]→[99%]→[成功/失败]`,上限 100 行);上传流程本身不建行,只对服务端建的行做最终校验定格
@@ -215,9 +221,10 @@
   xterm.onData ──▶ toB64 ──▶ serial_write/telnet_write ──▶ 队列 ──▶ 端口/TCP
 
 上传(PC → 路由器当前目录):
-  pick_files ──▶ tftp_copy_in(入服务目录) ──▶ rsh_exec("tftp -g -l 'cwd/name' -r 'name' <pcIp>[:port]")
-  ├─ PC 服务端收 RRQ ──▶ Start/Progress/Done 事件 ──▶ 传输记录行
-  └─ 完成后 rsh_ls(cwd) 验证文件存在 ──▶ 行定格 成功/失败
+  pick_files ──▶ tftp_copy_in(入服务目录) ──▶ 遮罩开 ──▶ rsh_exec("tftp -g -l 'cwd/name' -r 'name' <pcIp>[:port]")
+  ├─ PC 服务端收 RRQ ──▶ Start/Progress/Done 事件(广播) ──▶ 传输记录行 + 遮罩进度
+  ├─ rsh_exec 返回后 waitTransferEvent:等传输记录行落定(exec 可能被 5s 窗口截断,事件才是完成依据)
+  └─ 完成后 rsh_ls(cwd) 验证文件存在 ──▶ 行定格 成功/失败 ──▶ 撤遮罩 ──▶ browse 刷新
 
 下载(路由器文件 → PC 指定路径):
   pick_save_path ──▶ rsh_exec("tftp -p -l 'remote' -r 'name' <pcIp>[:port]")
@@ -288,7 +295,7 @@ MCP(设备 → AI,同一输出流三路分发):
 
 - **迭代构建**:`cargo zigbuild --profile fast --target x86_64-pc-windows-gnu`(fast = 无 LTO/codegen-units 16/不 strip,增量 ~20s;release ~90s、7.4MB)
 - **正式包**:用 `--release`;产物 = `target/x86_64-pc-windows-gnu/release/easydevterm-app.exe` + `webview2-com-sys/*/out/x64/WebView2Loader.dll`(**必须 x64 目录**的 dll,arm64/x86 版会报 0xc000007b)
-- **单测**:`tools/hosttest`(宿主 cargo test,IAC 过滤、base64 往返、ls 双格式解析、TFTP 包编解码、标记提取、MCP 缓冲/游标/ANSI 剥离/JSON-RPC 分发,共 42 项;`#[path]` 直含 `src-tauri/src/mcp_core.rs` 测真代码)。windows-gnu 目标跑不了 cargo test(缺 dlltool),纯逻辑一律放 hosttest
+- **单测**:`tools/hosttest`(宿主 cargo test,IAC 过滤、base64 往返、ls 双格式解析、TFTP 包编解码、标记提取、MCP 缓冲/游标/ANSI 剥离/JSON-RPC 分发,共 48 项;`#[path]` 直含 `src-tauri/src/mcp_core.rs` 测真代码)。windows-gnu 目标跑不了 cargo test(缺 dlltool),纯逻辑一律放 hosttest
 - **集成**:tools/ptytest 验证轮询读写模式;Windows 侧 com0com 可选
 
 ## 10. 维护备忘(常见修改落点)
@@ -302,7 +309,7 @@ MCP(设备 → AI,同一输出流三路分发):
 | MCP 读取语义(游标/ANSI/脚注) | `src-tauri/src/mcp_core.rs`(`read_advance`/`strip_ansi`/`normalize_newlines`)+ `mcp.rs` `session_read` |
 | MCP 端口/鉴权/启停策略 | `src-tauri/src/mcp.rs`(HTTP 层)+ `lib.rs spawn_mcp_thread` + `settings.rs mcp_*` |
 | AI 徽标衰减时间 | `src-tauri/src/mcp_core.rs` `AI_ACTIVITY_TIMEOUT_MS` |
-| 传输记录展示格式 | `panels.js` `setTransferRow` 及两处 evCh |
+| 传输记录展示格式 / 传输遮罩 | `panels.js` `setTransferRow` + `xferEventChannel`(面板单例事件通道)+ `uploadLock*`/`waitTransferEvent` |
 | TFTP 协议行为(超时/块大小/重传) | `src-tauri/src/tftp.rs` 常量区 |
 | 隐藏会话登录流程 | `src-tauri/src/rsh.rs` `connect_and_login` |
 | 扫描策略(超时/并发/顺序) | `src-tauri/src/discover.rs` `scan_subnet` |

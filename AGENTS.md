@@ -30,7 +30,7 @@ src-tauri/target/x86_64-pc-windows-gnu/<profile>/WebView2Loader.dll   # 构建�
 ## 测试
 
 ```bash
-cd tools/hosttest && cargo test --lib   # 纯逻辑单测 42 项,宿主跑(IAC/base64/ls/TFTP/MCP 等)
+cd tools/hosttest && cargo test --lib   # 纯逻辑单测 48 项,宿主跑(IAC/base64/ls/TFTP/MCP 等)
 cd tools/ptytest  && cargo run          # pty 回环集成演示
 ```
 
