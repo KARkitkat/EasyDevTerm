@@ -209,6 +209,7 @@ pub fn run() {
             tftp::tftp_server_start,
             tftp::tftp_server_stop,
             tftp::tftp_server_status,
+            tftp::tftp_in_flight,
             tftp::tftp_default_dir,
             tftp::tftp_get,
             tftp::tftp_put,

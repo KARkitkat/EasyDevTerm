@@ -129,6 +129,13 @@ input, textarea { user-select: text; }
 @keyframes xfer-pulse { 0%, 100% { color: var(--fg); opacity: 1; } 50% { color: var(--accent); opacity: 0.55; } }
 .xfer-active svg { animation: xfer-pulse 1.1s ease-in-out infinite; }
 
+/* Upload overlay over the router file list: the hidden shell is busy with
+   the tftp transfer, so ls queued behind it would time out empty - block
+   the list (and its refresh button row) until the upload settles. */
+.rb-list-wrap { position: relative; display: flex; flex-direction: column; gap: 4px; }
+.rb-upload-lock { position: absolute; inset: 0; background: rgba(0, 0, 0, 0.45); z-index: 5; display: flex; align-items: center; justify-content: center; border-radius: 4px; cursor: wait; }
+.rb-upload-lock-box { background: var(--side); border: 1px solid var(--accent); border-radius: 6px; padding: 10px 18px; color: var(--fg); font-size: 12px; }
+
 /* Permission edit dialog: dim overlay + centered card (settings-card look). */
 .perm-dialog { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.45); z-index: 998; display: flex; align-items: center; justify-content: center; }
 .perm-box { background: var(--side); border: 1px solid var(--border); border-radius: 6px; padding: 14px; min-width: 240px; color: var(--fg); }

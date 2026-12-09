@@ -647,12 +647,14 @@ export async function showTftpPanel() {
       <input id="rb-pass" value="" placeholder="密码(空=用自动登录设置;改后点连接仅本次有效)" style="flex:1" />
     </div>
     <p class="muted" id="rb-status">连接后显示目录(初始为登录目录)</p>
+    <div class="rb-list-wrap" id="rb-list-wrap">
     <div class="row" id="rb-path-row" style="display:none">
       <button id="rb-up" title="上一级" style="padding:6px 8px;line-height:0"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
       <span id="rb-path" class="muted" style="flex:1;word-break:break-all"></span>
       <button id="rb-refresh" title="刷新" style="padding:6px 8px;line-height:0"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 1.5v3h-3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
     </div>
     <div id="rb-list" class="scroll-list"></div>
+    </div>
     <div class="row" id="rb-upload-row" style="display:none;align-items:stretch;margin-top:6px">
       <button id="rb-upload" class="rb-upload" title="选择 PC 文件上传到当前目录" style="flex:1;margin-top:0">上传</button>
       <button id="rb-transfers" title="传输记录" style="padding:6px 8px;line-height:0"><svg viewBox="0 0 16 16" width="14" height="14"><path d="M5.5 13.5v-11M2.5 5.5l3-3 3 3M10.5 2.5v11M7.5 10.5l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
@@ -805,27 +807,41 @@ export async function showTftpPanel() {
 
   /// Ensure the TFTP server runs on the relay dir (tftptmp). Returns the
   /// actual port (69, or a fallback when 69 was taken) or null on failure.
+  /// The panel's ONE event channel (xferEvents) is attached here and by the
+  /// upload flow, so transfer log rows and the overlay stay fed regardless
+  /// of which flow started the server (backend re-attach is a no-error op).
+  let xferEvents = null;
+  function xferEventChannel() {
+    if (xferEvents) return xferEvents;
+    xferEvents = channel((msg) => {
+      const ev = typeof msg === "string" ? JSON.parse(msg) : msg;
+      if (ev.kind === "start") {
+        setTransferRow(ev.dir, ev.file, "0%", ev.total != null ? `${ev.total}B ← ${ev.peer ?? ""}` : `← ${ev.peer ?? ""}`);
+        // Overlay only for the flow that opened it; the label says which.
+        if (uploadLock.el) uploadLockProgress(`${ev.dir === "get" ? "上传" : "下载"} ${ev.file} 0%`);
+      } else if (ev.kind === "progress") {
+        const pct = ev.total ? Math.min(99, Math.floor((ev.bytes / ev.total) * 100)) : 99;
+        setTransferRow(ev.dir, ev.file, `${pct}%`, `${ev.bytes}B`);
+        if (uploadLock.el) {
+          const label = ev.dir === "get" ? "上传" : "下载";
+          uploadLockProgress(ev.total != null ? `${label} ${ev.file} ${pct}%(${ev.bytes}B/${ev.total}B)` : `${label} ${ev.file} ${ev.bytes}B`);
+        }
+      } else if (ev.kind === "done") {
+        setTransferRow(ev.dir, ev.file, "成功", `${ev.bytes}B ${ev.speed ?? ""}B/s`, "ok");
+        refreshFiles();
+      } else if (ev.kind === "error") {
+        setTransferRow(ev.dir, ev.file, "失败", ev.message, "fail");
+      }
+    });
+    return xferEvents;
+  }
   async function ensureTftpServer() {
     const srvPort = parseInt(portInput?.value ?? "69", 10) || 69;
-    const running = await invoke("tftp_server_status").catch(() => false);
-    if (running) return srvPort;
-    rbStatus.textContent = "自动启动 TFTP 服务端…";
+    // (Re)attach the shared channel every time: backend treats an already-
+    // running server as channel-attach, keeping events flowing.
+    rbStatus.textContent = "确保 TFTP 服务端运行…";
     try {
-      const evCh = channel((msg) => {
-        const ev = typeof msg === "string" ? JSON.parse(msg) : msg;
-        if (ev.kind === "start") {
-          setTransferRow(ev.dir, ev.file, "0%", ev.total != null ? `${ev.total}B ← ${ev.peer ?? ""}` : `← ${ev.peer ?? ""}`);
-        } else if (ev.kind === "progress") {
-          const pct = ev.total ? Math.min(99, Math.floor((ev.bytes / ev.total) * 100)) : 99;
-          setTransferRow(ev.dir, ev.file, `${pct}%`, `${ev.bytes}B`);
-        } else if (ev.kind === "done") {
-          setTransferRow(ev.dir, ev.file, "成功", `${ev.bytes}B ${ev.speed ?? ""}B/s`, "ok");
-          refreshFiles();
-        } else if (ev.kind === "error") {
-          setTransferRow(ev.dir, ev.file, "失败", ev.message, "fail");
-        }
-      });
-      const r = await invoke("tftp_server_start", { args: { dir: await defaultTftpDir(), port: srvPort }, onEvent: evCh });
+      const r = await invoke("tftp_server_start", { args: { dir: await defaultTftpDir(), port: srvPort }, onEvent: xferEventChannel() });
       srvStatus.textContent = "运行中";
       toggleBtn.textContent = "停止";
       toggleBtn.classList.add("stop");
@@ -871,11 +887,16 @@ export async function showTftpPanel() {
     const remote = cwd === "/" ? `/${name}` : `${cwd}/${name}`;
     setTransferRow("put", name, "0%", `← ${remote}`);
     rbStatus.textContent = `下载 ${name}…`;
+    // Overlay the list while the device pushes the file: same contract as
+    // the upload overlay (block refresh/browse, live progress from events).
+    uploadLockOn(`下载 ${name} …`);
     try {
       const out = await invoke("rsh_exec", {
         args: rshArgs(),
         cmd: `tftp -p -l '${remote}' -r '${name}' ${pcIp}${srvPort === 69 ? "" : " " + srvPort}`,
       });
+      // The exec may return early; the push runs on. Wait for the log row.
+      await waitTransferEvent("put", name);
       const errText = (out || "").trim();
       if (errText) {
         setTransferRow("put", name, "失败", errText, "fail");
@@ -883,6 +904,7 @@ export async function showTftpPanel() {
         return;
       }
       // file landed in the server dir; move it to the chosen save path
+      uploadLockProgress(`转存 ${name} …`);
       await invoke("tftp_export", { srvDir, name, savePath });
       setTransferRow("put", name, "成功", `→ ${savePath}`, "ok");
       rbStatus.textContent = `下载完成: ${savePath}`;
@@ -890,6 +912,8 @@ export async function showTftpPanel() {
     } catch (e) {
       setTransferRow("put", name, "失败", String(e), "fail");
       rbStatus.textContent = `下载失败: ${e}`;
+    } finally {
+      uploadLockOff();
     }
   }
 
@@ -908,6 +932,7 @@ export async function showTftpPanel() {
     const remote = cwd === "/" ? `/${name}` : `${cwd}/${name}`;
     const portArg = srvPort === 69 ? "" : ` ${srvPort}`;
     rbStatus.textContent = `读取 ${name}…`;
+    uploadLockOn(`读取 ${name} …`);
     try {
       setTransferRow("open", name, "0%", `← ${remote}`);
       // permissions probe and the tftp push are independent: run concurrently
@@ -917,9 +942,12 @@ export async function showTftpPanel() {
         args: rshArgs(),
         cmd: `tftp -p -l '${remote}' -r '${name}' ${pcIp}${portArg}`,
       }) || "").trim();
+      // Wait out the push (events own the row) before touching the local copy.
+      await waitTransferEvent("put", name);
       if (pushOut) {
         setTransferRow("open", name, "失败", pushOut, "fail");
         rbStatus.textContent = `读取失败: ${pushOut}`;
+        uploadLockOff();
         return;
       }
       const permMatch = /(?:^|\s)([-dl][rwxstST-]{9})/.exec(await lsPromise || "");
@@ -934,6 +962,7 @@ export async function showTftpPanel() {
       if (bytes.includes(0)) {
         setTransferRow("open", name, "失败", "二进制文件", "fail");
         rbStatus.textContent = "二进制文件,内置编辑器不支持,请使用下载";
+        uploadLockOff();
         return;
       }
       const dec = new TextDecoder("utf-8", { fatal: false });
@@ -974,6 +1003,7 @@ export async function showTftpPanel() {
         </div>
       `;
       document.body.appendChild(ov);
+      uploadLockOff(); // push done, editor open: the list is usable again
       const ta = ov.querySelector("#ed-text");
       const gutter = ov.querySelector("#ed-gutter");
       ta.value = text;
@@ -1157,6 +1187,7 @@ export async function showTftpPanel() {
       });
     } catch (e) {
       rbStatus.textContent = String(e);
+      uploadLockOff();
     }
   }
 
@@ -1354,27 +1385,13 @@ export async function showTftpPanel() {
       dirInput.value = srvDir;
     }
 
-    // ensure TFTP server is running for the device to pull from
+    // ensure TFTP server is running for the device to pull from; the shared
+    // panel channel carries the events (log rows + overlay progress).
     let srvPort = parseInt(portInput?.value ?? "69", 10) || 69;
-    const running = await invoke("tftp_server_status").catch(() => false);
-    if (!running) {
-      rbStatus.textContent = "自动启动 TFTP 服务端…";
+    {
+      rbStatus.textContent = "确保 TFTP 服务端运行…";
       try {
-        const evCh = channel((msg) => {
-          const ev = typeof msg === "string" ? JSON.parse(msg) : msg;
-          if (ev.kind === "start") {
-            setTransferRow(ev.dir, ev.file, "0%", ev.total != null ? `${ev.total}B ← ${ev.peer ?? ""}` : `← ${ev.peer ?? ""}`);
-          } else if (ev.kind === "progress") {
-            const pct = ev.total ? Math.min(99, Math.floor((ev.bytes / ev.total) * 100)) : 99;
-            setTransferRow(ev.dir, ev.file, `${pct}%`, `${ev.bytes}B`);
-          } else if (ev.kind === "done") {
-            setTransferRow(ev.dir, ev.file, "成功", `${ev.bytes}B ${ev.speed ?? ""}B/s`, "ok");
-            refreshFiles();
-          } else if (ev.kind === "error") {
-            setTransferRow(ev.dir, ev.file, "失败", ev.message, "fail");
-          }
-        });
-        const r = await invoke("tftp_server_start", { args: { dir: srvDir, port: srvPort }, onEvent: evCh });
+        const r = await invoke("tftp_server_start", { args: { dir: srvDir, port: srvPort }, onEvent: xferEventChannel() });
         srvStatus.textContent = "运行中";
         toggleBtn.textContent = "停止";
         toggleBtn.classList.add("stop");
@@ -1396,24 +1413,34 @@ export async function showTftpPanel() {
     let ok = 0;
     for (const src of paths) {
       const name = src.split(/[\\/]/).pop();
+      // Overlay the file list for the whole per-file cycle. The hidden shell
+      // serializes commands, so ls queued behind a running tftp transfer
+      // times out empty - the overlay blocks refresh/browse until the server
+      // reports the transfer settled (same events that feed the log row).
+      uploadLockOn(`上传 ${name} …`);
       try {
         await invoke("tftp_copy_in", { dir: srvDir, src, name });
         // device pulls from PC; -l is the router-side target path
         const target = cwd === "/" ? `/${name}` : `${cwd}/${name}`;
         // busybox tftp takes an optional trailing PORT
         const portArg = srvPort === 69 ? "" : ` ${srvPort}`;
-        // The server's own events own the progress row ("get:<file>"); here we
-        // only send the command and then verify the result.
         const out = await invoke("rsh_exec", {
           args: rshArgs(),
           cmd: `tftp -g -l '${target}' -r '${name}' ${pcIp}${portArg}`,
         });
-        // busybox tftp prints errors ("tftp: ...") on failure; empty = success
-        const errText = (out || "").trim();
-        if (errText) {
-          setTransferRow("get", name, "失败", errText, "fail");
+        // rsh_exec returning (empty or not) says nothing about the transfer:
+        // the exec window may cut it off while the device is still pulling.
+        // The transfer-log events (start/progress/done/error, now broadcast
+        // to every attached channel) are the single source of truth - wait
+        // on the same signal the log row uses. 10min cap guards a stuck
+        // device; server-down (no events possible) falls through instantly.
+        const settled = await waitTransferEvent("get", name);
+        if (settled === false) {
+          // Server not running: the pull cannot have happened at all.
+          setTransferRow("get", name, "失败", "TFTP 服务端未运行", "fail");
         } else {
-          // verify the file really landed
+          // Transfer over server-side. Verify the file really landed.
+          uploadLockProgress(`校验 ${name} …`);
           const entries = await invoke("rsh_ls", { args: rshArgs(), path: cwd });
           const found = entries.find((e) => e.name === name);
           if (found) {
@@ -1427,8 +1454,12 @@ export async function showTftpPanel() {
         setTransferRow("get", name, "失败", String(e), "fail");
       }
       rbStatus.textContent = `上传 ${ok}/${paths.length} …`;
+      // More files queued? Keep the overlay up for the next one; otherwise
+      // drop it (this file's transfer has fully settled by now).
+      if (!anyTransferActive()) uploadLockOff();
     }
     rbStatus.textContent = `上传完成: ${ok}/${paths.length} → ${cwd}`;
+    uploadLockOff();
     browse(cwd);
   });
 
@@ -1491,6 +1522,49 @@ export async function showTftpPanel() {
     el.style.color = cls === "fail" ? "#e06c75" : cls === "ok" ? "#98c379" : "";
     // busy while a percentage/first-contact tag shows; done on 成功/失败
     transferBusy(key, !["成功", "失败"].includes(tag) && !tag.startsWith("提示"));
+  }
+
+  /// Upload overlay over the router file list: shown while an upload-driven
+  /// transfer row is in flight (same lifecycle as the transfer log), removed
+  /// when every row settles. The hidden shell serializes commands, so ls
+  /// clicked during a big transfer would block/time out - the overlay blocks
+  /// the list instead and carries the live progress text.
+  const uploadLock = { el: null };
+  function uploadLockOn(text) {
+    if (!uploadLock.el) {
+      const wrap = p.querySelector("#rb-list-wrap");
+      uploadLock.el = document.createElement("div");
+      uploadLock.el.className = "rb-upload-lock";
+      uploadLock.el.innerHTML = `<div class="rb-upload-lock-box"></div>`;
+      wrap.appendChild(uploadLock.el);
+    }
+    uploadLock.el.querySelector(".rb-upload-lock-box").textContent = text;
+  }
+  function uploadLockProgress(text) {
+    if (uploadLock.el) uploadLock.el.querySelector(".rb-upload-lock-box").textContent = text;
+  }
+  function uploadLockOff() {
+    uploadLock.el?.remove();
+    uploadLock.el = null;
+  }
+  /// True while any transfer row is unfinished (the overlay's on/off source).
+  function anyTransferActive() {
+    return activeTransfers.size > 0;
+  }
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  /// Wait until the transfer log reports this file settled (done/error) or
+  /// the cap passes. Subscribes to the SAME events the log row uses - one
+  /// source of truth for both. Returns false only when the server is down
+  /// (no event can ever arrive); true on settled or timeout.
+  async function waitTransferEvent(dir, file) {
+    const up = await invoke("tftp_server_status").catch(() => false);
+    if (!up) return false;
+    const deadline = Date.now() + 600000;
+    for (;;) {
+      if (!activeTransfers.has(`${dir}:${file}`)) return true; // row settled
+      if (Date.now() > deadline) return true;
+      await sleep(150);
+    }
   }
 
   function addTransfer(text) {

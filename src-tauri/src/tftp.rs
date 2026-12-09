@@ -188,6 +188,61 @@ impl TftpEvent {
 
 // ---------------- server ----------------
 
+/// One transfer currently running inside the server, for frontend polling:
+/// the transfer log rides on per-client event channels that only exist when
+/// THIS frontend started the server - the overlay needs the truth regardless.
+#[derive(Debug, Clone, Serialize)]
+pub struct InFlight {
+    pub dir: String, // "get" | "put"
+    pub file: String,
+    pub bytes: u64,
+    pub total: Option<u64>,
+}
+
+/// Live transfers, global so transfer threads and the poll command share it
+/// without threading a State reference through spawn boundaries.
+static IN_FLIGHT: std::sync::Mutex<Vec<InFlight>> = std::sync::Mutex::new(Vec::new());
+
+fn flight_start(dir: &str, file: &str, total: Option<u64>) {
+    let mut v = IN_FLIGHT.lock().unwrap();
+    v.retain(|f| !(f.dir == dir && f.file == file));
+    v.push(InFlight { dir: dir.into(), file: file.into(), bytes: 0, total });
+}
+
+fn flight_progress(dir: &str, file: &str, bytes: u64) {
+    if let Some(f) = IN_FLIGHT.lock().unwrap().iter_mut().find(|f| f.dir == dir && f.file == file) {
+        f.bytes = bytes;
+    }
+}
+
+fn flight_end(dir: &str, file: &str) {
+    IN_FLIGHT.lock().unwrap().retain(|f| !(f.dir == dir && f.file == file));
+}
+
+/// Snapshot of live transfers for the frontend (upload overlay polling).
+#[tauri::command]
+pub fn tftp_in_flight() -> Vec<InFlight> {
+    IN_FLIGHT.lock().unwrap().clone()
+}
+
+/// Event sinks of every client that started (or attached to) the server.
+/// Global so transfer threads broadcast without threading State around.
+/// Multiple channels = transfer log AND overlay stay fed no matter which
+/// flow started the server last.
+type EventChannels = std::sync::Mutex<Vec<Channel<String>>>;
+
+static EVENT_SINKS: std::sync::OnceLock<EventChannels> = std::sync::OnceLock::new();
+
+fn sinks() -> &'static EventChannels {
+    EVENT_SINKS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// Send one event to every registered channel (a dead channel just drops).
+fn broadcast(msg: &str) {
+    let mut sinks = sinks().lock().unwrap();
+    sinks.retain(|ch| ch.send(msg.to_string()).is_ok());
+}
+
 #[derive(Default)]
 pub struct TftpServer {
     running: AtomicBool,
@@ -226,8 +281,14 @@ pub fn tftp_server_start(
     args: TftpServerStartArgs,
     on_event: Channel<String>,
 ) -> Result<String, String> {
+    // Already running: just attach this client's event channel and report.
+    // Every flow (upload/download/assistant) gets transfer events this way,
+    // whichever started the server.
     if state.running.load(Ordering::Relaxed) {
-        return Err("TFTP 服务端已在运行".into());
+        let mut s = sinks().lock().unwrap();
+        let _ = on_event.send(r#"{"kind":"state","state":"running"}"#.into());
+        s.push(on_event);
+        return Ok("TFTP 服务端已在运行(已接入事件推送)".into());
     }
     // Validate/create directory.
     let dir_path = std::path::PathBuf::from(&args.dir);
@@ -276,9 +337,11 @@ pub fn tftp_server_start(
     let running = Arc::new(AtomicBool::new(true));
     let server_running = running.clone();
     let dir = Arc::new(dir_path);
+    // This starter's channel joins the broadcast list; run_transfer reads it.
+    sinks().lock().unwrap().push(on_event.clone());
 
     std::thread::spawn(move || {
-        let _ = on_event.send(r#"{"kind":"state","state":"running"}"#.into());
+        broadcast(r#"{"kind":"state","state":"running"}"#);
         let mut buf = [0u8; 2048]; // enough for RRQ/WRQ + options
         while server_running.load(Ordering::Relaxed) {
             socket.set_read_timeout(Some(Duration::from_millis(500))).ok();
@@ -288,7 +351,6 @@ pub fn tftp_server_start(
                         // Per-request transfer thread with its own socket bound
                         // to an ephemeral port (standard TFTP behavior).
                         let dir = dir.clone();
-                        let ev = on_event.clone();
                         let server_running = server_running.clone();
                         std::thread::spawn(move || {
                             let xfer = UdpSocket::bind("0.0.0.0:0");
@@ -297,7 +359,7 @@ pub fn tftp_server_start(
                                 Err(_) => return,
                             };
                             let _ = xfer.connect(peer);
-                            run_transfer(xfer, req, (*dir).clone(), peer.to_string(), ev, server_running);
+                            run_transfer(xfer, req, (*dir).clone(), peer.to_string(), server_running);
                         });
                     }
                 }
@@ -306,7 +368,8 @@ pub fn tftp_server_start(
                 Err(_) => break,
             }
         }
-        let _ = on_event.send(r#"{"kind":"state","state":"stopped"}"#.into());
+        broadcast(r#"{"kind":"state","state":"stopped"}"#);
+        sinks().lock().unwrap().clear();
     });
 
     if bound_port == args.port {
@@ -331,12 +394,24 @@ pub fn tftp_server_status(state: State<'_, TftpServer>) -> bool {
 }
 
 /// One RRQ or WRQ transfer on a dedicated connected socket.
+/// RAII registration in the in-flight table: inserted on create, removed on
+/// drop, so every early return in run_transfer cleans up.
+struct FlightGuard {
+    dir: &'static str,
+    file: String,
+}
+
+impl Drop for FlightGuard {
+    fn drop(&mut self) {
+        flight_end(self.dir, &self.file);
+    }
+}
+
 fn run_transfer(
     xfer: UdpSocket,
     req: Request,
     dir: std::path::PathBuf,
     peer: String,
-    ev: Channel<String>,
     running: Arc<AtomicBool>,
 ) {
     xfer.set_read_timeout(Some(Duration::from_millis(TIMEOUT_MS))).ok();
@@ -344,7 +419,7 @@ fn run_transfer(
     let mode = req.mode;
     if mode != "octet" && mode != "netascii" {
         let _ = xfer.send(&make_error(4, "only octet supported"));
-        let _ = ev.send(TftpEvent::Error { dir: dir_label(req.opcode), file: req.filename.clone(), message: "unsupported mode".into() }.to_json());
+        broadcast(&TftpEvent::Error { dir: dir_label(req.opcode), file: req.filename.clone(), message: "unsupported mode".into() }.to_json());
         return;
     }
 
@@ -353,7 +428,7 @@ fn run_transfer(
             // Device pulls a file from `dir`.
             let Some(fname) = safe_filename(&req.filename) else {
                 let _ = xfer.send(&make_error(2, "invalid filename"));
-                let _ = ev.send(TftpEvent::Error { dir: "get".into(), file: req.filename, message: "invalid filename".into() }.to_json());
+                broadcast(&TftpEvent::Error { dir: "get".into(), file: req.filename, message: "invalid filename".into() }.to_json());
                 return;
             };
             let path = dir.join(&fname);
@@ -361,12 +436,14 @@ fn run_transfer(
                 Ok(d) => d,
                 Err(e) => {
                     let _ = xfer.send(&make_error(1, "file not found"));
-                    let _ = ev.send(TftpEvent::Error { dir: "get".into(), file: fname, message: format!("read: {e}") }.to_json());
+                    broadcast(&TftpEvent::Error { dir: "get".into(), file: fname, message: format!("read: {e}") }.to_json());
                     return;
                 }
             };
             let total = data.len() as u64;
-            let _ = ev.send(TftpEvent::Start { dir: "get".into(), file: fname.clone(), peer: peer.clone(), total: Some(total) }.to_json());
+            broadcast(&TftpEvent::Start { dir: "get".into(), file: fname.clone(), peer: peer.clone(), total: Some(total) }.to_json());
+            let _guard = FlightGuard { dir: "get", file: fname.clone() };
+            flight_start("get", &fname, Some(total));
 
             // Send with retransmit-until-ACK; final block (size < blksize) ends.
             let mut block: u16 = 0;
@@ -382,7 +459,7 @@ fn run_transfer(
                 let mut retries = RETRIES;
                 loop {
                     if xfer.send(&pkt).is_err() {
-                        let _ = ev.send(TftpEvent::Error { dir: "get".into(), file: fname.clone(), message: "send failed".into() }.to_json());
+                        broadcast(&TftpEvent::Error { dir: "get".into(), file: fname.clone(), message: "send failed".into() }.to_json());
                         return;
                     }
                     match xfer.recv(&mut buf) {
@@ -391,19 +468,19 @@ fn run_transfer(
                                 break;
                             }
                             if parse_error(&buf[..n]).is_some() {
-                                let _ = ev.send(TftpEvent::Error { dir: "get".into(), file: fname.clone(), message: "peer error".into() }.to_json());
+                                broadcast(&TftpEvent::Error { dir: "get".into(), file: fname.clone(), message: "peer error".into() }.to_json());
                                 return;
                             }
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock => {
                             retries -= 1;
                             if retries == 0 {
-                                let _ = ev.send(TftpEvent::Error { dir: "get".into(), file: fname.clone(), message: "timeout".into() }.to_json());
+                                broadcast(&TftpEvent::Error { dir: "get".into(), file: fname.clone(), message: "timeout".into() }.to_json());
                                 return;
                             }
                         }
                         Err(_) => {
-                            let _ = ev.send(TftpEvent::Error { dir: "get".into(), file: fname.clone(), message: "recv failed".into() }.to_json());
+                            broadcast(&TftpEvent::Error { dir: "get".into(), file: fname.clone(), message: "recv failed".into() }.to_json());
                             return;
                         }
                     }
@@ -412,7 +489,8 @@ fn run_transfer(
                     }
                 }
                 sent += chunk.len() as u64;
-                let _ = ev.send(TftpEvent::Progress { dir: "get".into(), file: fname.clone(), bytes: sent, total: Some(total) }.to_json());
+                flight_progress("get", &fname, sent);
+                broadcast(&TftpEvent::Progress { dir: "get".into(), file: fname.clone(), bytes: sent, total: Some(total) }.to_json());
                 if chunk.len() < blksize {
                     break;
                 }
@@ -421,13 +499,13 @@ fn run_transfer(
                 }
             }
             let secs = start_time.elapsed().as_secs_f64().max(0.001);
-            let _ = ev.send(TftpEvent::Done { dir: "get".into(), file: fname, bytes: total, speed: (total as f64 / secs) as u64 }.to_json());
+            broadcast(&TftpEvent::Done { dir: "get".into(), file: fname, bytes: total, speed: (total as f64 / secs) as u64 }.to_json());
         }
         OPCODE_WRQ => {
             // Device pushes a file into `dir`.
             let Some(fname) = safe_filename(&req.filename) else {
                 let _ = xfer.send(&make_error(2, "invalid filename"));
-                let _ = ev.send(TftpEvent::Error { dir: "put".into(), file: req.filename, message: "invalid filename".into() }.to_json());
+                broadcast(&TftpEvent::Error { dir: "put".into(), file: req.filename, message: "invalid filename".into() }.to_json());
                 return;
             };
             let path = dir.join(&fname);
@@ -435,11 +513,13 @@ fn run_transfer(
                 Ok(f) => f,
                 Err(e) => {
                     let _ = xfer.send(&make_error(2, "cannot create file"));
-                    let _ = ev.send(TftpEvent::Error { dir: "put".into(), file: fname, message: format!("create: {e}") }.to_json());
+                    broadcast(&TftpEvent::Error { dir: "put".into(), file: fname, message: format!("create: {e}") }.to_json());
                     return;
                 }
             };
-            let _ = ev.send(TftpEvent::Start { dir: "put".into(), file: fname.clone(), peer: peer.clone(), total: None }.to_json());
+            broadcast(&TftpEvent::Start { dir: "put".into(), file: fname.clone(), peer: peer.clone(), total: None }.to_json());
+            let _guard = FlightGuard { dir: "put", file: fname.clone() };
+            flight_start("put", &fname, None);
 
             // If options were requested, answer with OACK and start at block 0
             // (client then sends DATA block 1). Without options, ACK block 0.
@@ -488,23 +568,24 @@ fn run_transfer(
                         }
                         if file.write_all(&buf[4..n]).is_err() {
                             let _ = xfer.send(&make_error(3, "disk full"));
-                            let _ = ev.send(TftpEvent::Error { dir: "put".into(), file: fname.clone(), message: "disk write failed".into() }.to_json());
+                            broadcast(&TftpEvent::Error { dir: "put".into(), file: fname.clone(), message: "disk write failed".into() }.to_json());
                             return;
                         }
                         let _ = xfer.send(&make_ack(block));
                         received += (n - 4) as u64;
                         expect = expect.wrapping_add(1);
-                        let _ = ev.send(TftpEvent::Progress { dir: "put".into(), file: fname.clone(), bytes: received, total: None }.to_json());
+                        flight_progress("put", &fname, received);
+                        broadcast(&TftpEvent::Progress { dir: "put".into(), file: fname.clone(), bytes: received, total: None }.to_json());
                         if n - 4 < blksize {
                             // final block
                             drop(file);
                             let secs = start_time.elapsed().as_secs_f64().max(0.001);
-                            let _ = ev.send(TftpEvent::Done { dir: "put".into(), file: fname, bytes: received, speed: (received as f64 / secs) as u64 }.to_json());
+                            broadcast(&TftpEvent::Done { dir: "put".into(), file: fname, bytes: received, speed: (received as f64 / secs) as u64 }.to_json());
                             return;
                         }
                     }
                     OPCODE_ERROR => {
-                        let _ = ev.send(TftpEvent::Error { dir: "put".into(), file: fname, message: "peer aborted".into() }.to_json());
+                        broadcast(&TftpEvent::Error { dir: "put".into(), file: fname, message: "peer aborted".into() }.to_json());
                         return;
                     }
                     _ => {}
