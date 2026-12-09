@@ -25,6 +25,19 @@ fn app_version(handle: tauri::AppHandle) -> String {
     handle.package_info().version.to_string()
 }
 
+/// Version + build time for the settings page footer. The build time is the
+/// unix epoch seconds DEVTERM_BUILD_UNIX baked in by build.rs at compile
+/// time; the frontend formats it as local time.
+#[tauri::command]
+fn build_info(handle: tauri::AppHandle) -> (String, u64) {
+    (
+        handle.package_info().version.to_string(),
+        option_env!("DEVTERM_BUILD_UNIX")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0),
+    )
+}
+
 /// Toggle WebView2 devtools (F12). The `devtools` cargo feature only makes
 /// the API available; devtools stay closed until this is called.
 #[tauri::command]
@@ -167,6 +180,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             greet,
             app_version,
+            build_info,
             devtools_toggle,
             set_zoom,
             mcp_status,
