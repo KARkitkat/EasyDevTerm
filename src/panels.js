@@ -2362,7 +2362,7 @@ export async function showSettingsPanel() {
       <div class="row"><span class="sc-label">端口</span><input id="st-mcp-port" type="number" min="1024" max="65535" value="${s.mcp_port ?? 7632}" style="flex:1" /></div>
       <div class="row"><span class="sc-label">令牌</span><input id="st-mcp-token" value="${escHtml(s.mcp_token ?? "")}" placeholder="留空 = 无鉴权" style="flex:1" /></div>
       <p class="muted" id="st-mcp-status">已停用。</p>
-      <p class="muted" style="margin-bottom:4px">把下面的提示词复制到你的 AI 规则文件(如 CLAUDE.md / .cursorrules),AI 即知道如何操作设备:</p>
+      <p class="muted" style="margin-bottom:4px">把下面的提示词复制到你的 AI 规则文件(如 CLAUDE.md / .cursorrules),AI 即知道如何操作设备。注意！建议配置好自动登录功能，而不是把密码发给AI来登录。</p>
       <div class="row"><button id="st-mcp-copy" title="复制提示词到剪贴板">复制提示词</button></div>
       <textarea id="st-mcp-hint" readonly rows="14" style="width:100%;font-size:11px;resize:vertical"></textarea>
     </div>
